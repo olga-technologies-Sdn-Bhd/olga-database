@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_FILES = [
     "001_schemas_sequences.sql", "010_tables.sql", "015_audit_history.sql", "020_constraints_indexes.sql", "025_invariants.sql",
-    "030_views.sql", "040_procedures.sql", "050_seed.sql", "055_industry_questionnaire_seed.sql", "060_security.sql", "065_social_capital_index.sql", "090_verify.sql",
+    "030_views.sql", "040_procedures.sql", "050_seed.sql", "055_industry_questionnaire_seed.sql", "060_security.sql", "065_social_capital_index.sql", "066_sci_product_v2.sql", "090_verify.sql",
 ]
 UPGRADE_FILES = [
     "migrations/003_v2_4_to_v2_5_profile_image.sql",
@@ -16,11 +16,12 @@ UPGRADE_FILES = [
     "migrations/005_v2_6_to_v2_7_chat_outbox_contract.sql",
     "migrations/006_v2_7_to_v2_8_industry_questionnaire.sql",
     "migrations/007_v2_8_to_v2_9_social_capital_index.sql",
+    "migrations/008_v2_9_to_v3_0_sci_product.sql",
 ]
 EXPECTED_TABLES = {
     "core.community", "core.organization", "core.organization_member", "core.member_profile", "core.sector",
     "core.member_sector", "core.sector_questionnaire", "core.profile_question", "core.sector_questionnaire_question", "core.member_questionnaire_response",
-    "core.member_question_answer", "core.member_geography", "core.profile_field_visibility", "core.member_verification",
+    "core.member_question_answer", "core.member_geography", "core.profile_field_visibility", "core.member_discovery_preference", "core.member_verification",
     "core.venture", "core.venture_geography", "core.venture_qualification",
     "iam.member", "iam.member_identity", "iam.role", "iam.permission", "iam.role_permission", "iam.member_role",
     "iam.member_device", "iam.auth_session", "consent.consent_policy", "consent.member_consent",
@@ -29,6 +30,10 @@ EXPECTED_TABLES = {
     "social.connection_request", "social.connection", "social.member_block", "social.member_report",
     "social.contact_record", "social.contact_identifier", "social.contact_link", "social.invite_batch",
     "social.invitation", "social.meeting_confirmation", "social.contact_link_event", "social.sci_rollup",
+    "social.contact_suppression", "social.sci_product_config", "social.sci_member_state", "social.sci_goal", "social.sci_goal_milestone",
+    "social.sci_contact_projection", "social.sci_summary_projection", "social.sci_snapshot", "social.sci_band_change",
+    "social.relationship_outcome", "social.relationship_outcome_party", "social.relationship_outcome_confirmation",
+    "social.sci_relationship_projection", "social.sci_relationship_history", "social.sci_reach_out_projection",
     "chat.conversation", "chat.conversation_participant", "chat.message", "chat.message_receipt",
     "storage.file_asset", "storage.file_asset_link", "notification.notification_policy",
     "notification.notification_preference", "notification.push_token", "notification.notification",
@@ -36,9 +41,10 @@ EXPECTED_TABLES = {
     "nlp.nlp_ranking_config", "nlp.nlp_processing_job", "nlp.match_request", "nlp.nlp_match_result",
     "nlp.nlp_feedback", "nlp.match_suppression", "nlp.evaluation_dataset", "nlp.evaluation_pair",
     "nlp.evaluation_run", "nlp.venture_intent_set", "nlp.sci_scoring_config", "nlp.sci_calibration",
-    "nlp.sci_scoring_job", "nlp.sci_link_score", "moderation.moderation_case", "moderation.moderation_action",
+    "nlp.sci_scoring_job", "nlp.sci_link_score", "nlp.sci_estimated_contact_embedding", "nlp.sci_link_score_history",
+    "moderation.moderation_case", "moderation.moderation_action",
     "moderation.content_rule", "moderation.content_scan", "ops.outbox_event", "ops.idempotency_record",
-    "ops.background_job", "ops.sync_change", "ops.retention_policy", "ops.retention_execution",
+    "ops.background_job", "ops.sync_change", "ops.retention_policy", "ops.retention_execution", "ops.sci_change_approval",
     "ops.audit_event", "analytics.product_event",
 }
 
@@ -85,7 +91,7 @@ def main() -> None:
     for name, text in texts.items():
         validate_delimiters(name, text)
     combined = "\n".join([*texts.values(), (ROOT / "070_bind_identities.template.sql").read_text(encoding="utf-8")])
-    table_source = texts["010_tables.sql"] + "\n" + texts["065_social_capital_index.sql"]
+    table_source = texts["010_tables.sql"] + "\n" + texts["065_social_capital_index.sql"] + "\n" + texts["066_sci_product_v2.sql"]
     tables = parse_tables(table_source)
     if set(tables) != EXPECTED_TABLES:
         fail(f"table inventory mismatch; missing={sorted(EXPECTED_TABLES-set(tables))}, extra={sorted(set(tables)-EXPECTED_TABLES)}")
@@ -247,6 +253,31 @@ def main() -> None:
         if required_sci_contract not in sci:
             fail(f"SCI database contract is missing: {required_sci_contract}")
 
+    sci_v2 = texts["066_sci_product_v2.sql"]
+    for required_sci_v2_contract in (
+        "CREATE OR REPLACE FUNCTION nlp.get_sci_v2_scoring_candidates",
+        "p_max_rows NOT BETWEEN 50 AND 200",
+        "AS MATERIALIZED",
+        "CREATE OR REPLACE FUNCTION nlp.apply_sci_link_score_v2",
+        "floor(v_raw * 100 + 0.5)",
+        "SciLinkScoreChanged.v2",
+        "estimated_score_cap",
+        "network_threshold",
+        "rate_limit_group",
+        "max_per_week",
+        "reach_out_default_threshold",
+        "goal_increment_decision",
+        "CREATE OR REPLACE FUNCTION social.enforce_primary_sci_intent_change",
+        "interval '24 hours'",
+        "tag_fingerprint",
+        "CREATE TABLE IF NOT EXISTS social.sci_relationship_history",
+        "find_by_phone boolean NOT NULL DEFAULT false",
+        "find_by_email boolean NOT NULL DEFAULT false",
+        "FROM olga_nlp_worker",
+    ):
+        if required_sci_v2_contract not in sci_v2:
+            fail(f"SCI v2 database contract is missing: {required_sci_v2_contract}")
+
     full_setup = (ROOT / "OLGA_Connect_PostgreSQL_Full_Setup.sql").read_text(encoding="utf-8")
     for name, text in texts.items():
         if text.strip() not in full_setup:
@@ -255,8 +286,8 @@ def main() -> None:
         text = (ROOT / name).read_text(encoding="utf-8")
         if text.strip() not in full_setup:
             fail(f"standalone setup is missing upgrade {name}")
-    if not full_setup.rstrip().endswith("COMMIT;") or "OLGA.SchemaVersion=2.9" not in full_setup:
-        fail("standalone setup does not finish at schema v2.9")
+    if not full_setup.rstrip().endswith("COMMIT;") or "OLGA.SchemaVersion=3.0" not in full_setup:
+        fail("standalone setup does not finish at schema v3.0")
     print(f"Static validation passed: {len(tables)} PostgreSQL tables; foreign keys, indexes, functions, and generated setup resolve.")
 
 

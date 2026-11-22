@@ -9,12 +9,14 @@ schemas inside one database.
 - `001_schemas_sequences.sql` through `090_verify.sql`: ordered, maintainable schema source.
 - `build_full_setup.ps1`: rebuilds the standalone setup from the ordered source modules.
 - `build_sci_migration.ps1`: embeds the SCI source module in the standalone v2.8-to-v2.9 upgrade.
-- `build_existing_database_upgrade.ps1`: builds the data-preserving v2.4-to-v2.9 bundle for a
+- `build_sci_product_migrations.ps1`: generates the v2.9-to-v3.0 ordered migration and separate
+  development and production deployment artifacts from `066_sci_product_v2.sql`.
+- `build_existing_database_upgrade.ps1`: builds the data-preserving v2.4-to-v3.0 bundle for a
   database that previously ran only the older full setup.
 - `OLGA_Connect_PostgreSQL_Full_Setup.sql`: generated, transactional setup for a new database.
 - `migrations/003_v2_4_to_v2_5_profile_image.sql` through
-  `migrations/007_v2_8_to_v2_9_social_capital_index.sql`: ordered, rerunnable upgrades for databases
-  created from an older schema baseline. The current generated full setup already creates v2.9.
+  `migrations/008_v2_9_to_v3_0_sci_product.sql`: ordered, rerunnable upgrades for databases
+  created from an older schema baseline. The current generated full setup already creates v3.0.
 - `deploy_dbeaver.sql` and `deploy_dbeaver_prd.sql`: optional DBeaver database-name guards for
   `olga_connect_dev` and `olga_connect_prod`.
 - `migrate_dev_roles.sql`: one-time, data-preserving migration from the former service roles to
@@ -51,7 +53,7 @@ schemas inside one database.
 
 Follow [the DBeaver runbook](docs/dbeaver-deployment.md). The normal deployment artifact is
 `OLGA_Connect_PostgreSQL_Full_Setup.sql`; execute it as a script, not as individual statements.
-It creates the current v2.9 schema. Do not run historical migrations after a successful current
+It creates the current v3.0 schema. Do not run historical migrations after a successful current
 full setup.
 
 For an existing development database at v2.8, execute
@@ -59,8 +61,25 @@ For an existing development database at v2.8, execute
 transactional and rerunnable at v2.9. It installs `SCI_GLOBAL_V1` as `DRAFT`; activate it only after
 the scorer and calibration are reviewed.
 
+For an existing v2.9 database, execute the environment-specific v3.0 artifact:
+
+- Development: `deploy/development/OLGA_SCI_Product_v3_0.sql`
+- Production: `deploy/production/OLGA_SCI_Product_v3_0.sql`
+
+Each artifact has an exact database-name guard. The production artifact also rejects an active
+SCI v2 scorer without reviewed, non-empty calibration evidence. Automated ordered upgrades may
+use `migrations/008_v2_9_to_v3_0_sci_product.sql`, which has no database-name assumption.
+
+The v3.0 SCI product schema reflects the final product-owner decisions dated 22 November 2026:
+system-managed individual goals starting at 1,500, uncapped SCI, dynamic cursor-pageable Reach Out
+rankings, opt-in phone/email discovery, and frozen non-PII relationship history. Peer comparison is
+not provisioned in Phase 1. The post-1,500 goal increment remains NULL in the DRAFT product config
+until the business confirms that rule; do not activate goal progression with an unresolved value.
+Initial scoring and product-rule configurations carry the explicit initial approval recorded on that
+date. This approval does not cover future configuration/calibration changes or any legal launch gate.
+
 If the existing development database reports v2.4 because it ran the older full setup without the
-subsequent migrations, execute `migrations/upgrade_v2_4_to_v2_9.sql` instead. Do not run that bundle
+subsequent migrations, execute `migrations/upgrade_v2_4_to_v3_0.sql` instead. Do not run that bundle
 against a database reporting any other version.
 
 `070_bind_identities.template.sql` is a non-executable reference and is intentionally excluded from
@@ -96,6 +115,7 @@ When `065_social_capital_index.sql` changes, also rebuild its standalone migrati
 
 ```powershell
 .\build_sci_migration.ps1
+.\build_sci_product_migrations.ps1
 .\build_existing_database_upgrade.ps1
 ```
 
