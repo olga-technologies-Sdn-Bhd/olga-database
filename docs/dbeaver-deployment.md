@@ -70,7 +70,7 @@ SELECT
     ) AS history_trigger_count;
 ```
 
-Expected schema version after the ordered migrations: `OLGA.SchemaVersion=3.0`. Expected
+Expected schema version after the ordered migrations: `OLGA.SchemaVersion=3.2`. Expected
 history-trigger count: `11`.
 
 Run the rollback-only integration tests listed in the repository README only against a

@@ -14,9 +14,11 @@ schemas inside one database.
 - `build_existing_database_upgrade.ps1`: builds the data-preserving v2.4-to-v3.0 bundle for a
   database that previously ran only the older full setup.
 - `OLGA_Connect_PostgreSQL_Full_Setup.sql`: generated, transactional setup for a new database.
+- `New-AdminPortalProvisioningSql.ps1`: interactive generator for a reviewed, transactional
+  community and administrator provisioning script. See `docs/admin-portal-provisioning.md`.
 - `migrations/003_v2_4_to_v2_5_profile_image.sql` through
-  `migrations/008_v2_9_to_v3_0_sci_product.sql`: ordered, rerunnable upgrades for databases
-  created from an older schema baseline. The current generated full setup already creates v3.0.
+  `migrations/011_v3_1_to_v3_2_admin_community_contract.sql`: ordered, rerunnable upgrades for
+  databases created from an older schema baseline. The current generated full setup creates v3.2.
 - `deploy_dbeaver.sql` and `deploy_dbeaver_prd.sql`: optional DBeaver database-name guards for
   `olga_connect_dev` and `olga_connect_prod`.
 - `migrate_dev_roles.sql`: one-time, data-preserving migration from the former service roles to
@@ -53,8 +55,14 @@ schemas inside one database.
 
 Follow [the DBeaver runbook](docs/dbeaver-deployment.md). The normal deployment artifact is
 `OLGA_Connect_PostgreSQL_Full_Setup.sql`; execute it as a script, not as individual statements.
-It creates the current v3.0 schema. Do not run historical migrations after a successful current
+It creates the current v3.2 schema. Do not run historical migrations after a successful current
 full setup.
+
+For an existing v3.0 database, first run `migrations/010_v3_0_to_v3_1_admin_community.sql`. It adds
+the administrator tables and nullable community ownership columns, and backfills existing rows to
+`olga`. Deploy the matching community-aware Core API and worker, then run
+`migrations/011_v3_1_to_v3_2_admin_community_contract.sql` to close any deployment-window gaps and
+enforce the required constraints. Existing member and community IDs are unchanged.
 
 For an existing development database at v2.8, execute
 `migrations/007_v2_8_to_v2_9_social_capital_index.sql` as the migration identity. The migration is

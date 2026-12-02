@@ -8,7 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_FILES = [
     "001_schemas_sequences.sql", "010_tables.sql", "015_audit_history.sql", "020_constraints_indexes.sql", "025_invariants.sql",
-    "030_views.sql", "040_procedures.sql", "050_seed.sql", "055_industry_questionnaire_seed.sql", "060_security.sql", "065_social_capital_index.sql", "066_sci_product_v2.sql", "090_verify.sql",
+    "030_views.sql", "040_procedures.sql", "050_seed.sql", "055_industry_questionnaire_seed.sql", "060_security.sql",
+    "065_social_capital_index.sql", "066_sci_product_v2.sql", "067_admin_community.sql", "090_verify.sql",
 ]
 UPGRADE_FILES = [
     "migrations/003_v2_4_to_v2_5_profile_image.sql",
@@ -25,6 +26,7 @@ EXPECTED_TABLES = {
     "core.venture", "core.venture_geography", "core.venture_qualification",
     "iam.member", "iam.member_identity", "iam.role", "iam.permission", "iam.role_permission", "iam.member_role",
     "iam.member_device", "iam.auth_session", "consent.consent_policy", "consent.member_consent",
+    "iam.admin_principal", "iam.admin_community_access", "iam.admin_event_access",
     "consent.privacy_request", "consent.privacy_request_task", "event.venue", "event.event",
     "event.event_matching_policy", "event.event_registration", "event.live_mode_session", "event.event_presence",
     "social.connection_request", "social.connection", "social.member_block", "social.member_report",
@@ -91,7 +93,9 @@ def main() -> None:
     for name, text in texts.items():
         validate_delimiters(name, text)
     combined = "\n".join([*texts.values(), (ROOT / "070_bind_identities.template.sql").read_text(encoding="utf-8")])
-    table_source = texts["010_tables.sql"] + "\n" + texts["065_social_capital_index.sql"] + "\n" + texts["066_sci_product_v2.sql"]
+    table_source = "\n".join(texts[name] for name in (
+        "010_tables.sql", "065_social_capital_index.sql", "066_sci_product_v2.sql", "067_admin_community.sql",
+    ))
     tables = parse_tables(table_source)
     if set(tables) != EXPECTED_TABLES:
         fail(f"table inventory mismatch; missing={sorted(EXPECTED_TABLES-set(tables))}, extra={sorted(set(tables)-EXPECTED_TABLES)}")
@@ -286,8 +290,12 @@ def main() -> None:
         text = (ROOT / name).read_text(encoding="utf-8")
         if text.strip() not in full_setup:
             fail(f"standalone setup is missing upgrade {name}")
-    if not full_setup.rstrip().endswith("COMMIT;") or "OLGA.SchemaVersion=3.0" not in full_setup:
-        fail("standalone setup does not finish at schema v3.0")
+    if not re.search(r"COMMENT ON SCHEMA ops IS 'OLGA\.SchemaVersion=3\.2';\s*RESET ROLE;\s*COMMIT;\s*\Z", full_setup):
+        fail("standalone setup does not finish at schema v3.2")
+    for name in ("010_v3_0_to_v3_1_admin_community.sql", "011_v3_1_to_v3_2_admin_community_contract.sql"):
+        migration = (ROOT / "migrations" / name).read_text(encoding="utf-8")
+        if "IF current_version IS NULL OR current_version NOT IN" not in migration:
+            fail(f"{name} does not reject an unset schema version")
     print(f"Static validation passed: {len(tables)} PostgreSQL tables; foreign keys, indexes, functions, and generated setup resolve.")
 
 

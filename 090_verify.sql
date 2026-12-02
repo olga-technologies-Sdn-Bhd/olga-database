@@ -303,6 +303,33 @@ $$;
 
 -- The generated full setup appends migrations 003 through 008 after this baseline
 -- transaction. Existing databases run only the migrations needed from their version.
-COMMENT ON SCHEMA ops IS 'OLGA.SchemaVersion=2.4';
+DO $$
+BEGIN
+    IF to_regclass('iam.admin_principal') IS NULL OR to_regclass('iam.admin_community_access') IS NULL
+       OR to_regclass('iam.admin_event_access') IS NULL THEN
+        RAISE EXCEPTION 'administrator tables are missing';
+    END IF;
+    IF EXISTS (SELECT 1 FROM event.venue WHERE community_id IS NULL)
+       OR EXISTS (SELECT 1 FROM moderation.moderation_case WHERE community_id IS NULL)
+       OR EXISTS (SELECT 1 FROM consent.privacy_request WHERE community_id IS NULL) THEN
+        RAISE EXCEPTION 'community ownership backfill is incomplete';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM event.event e JOIN event.venue v ON v.venue_id = e.venue_id
+        WHERE e.venue_id IS NOT NULL AND e.community_id <> v.community_id
+    ) THEN
+        RAISE EXCEPTION 'cross-community event venue reference found';
+    END IF;
+    IF NOT has_table_privilege('olga_dml_writer', 'iam.admin_principal', 'SELECT,INSERT,UPDATE,DELETE')
+       OR NOT has_table_privilege('olga_dml_writer', 'iam.admin_community_access', 'SELECT,INSERT,UPDATE,DELETE')
+       OR NOT has_table_privilege('olga_reader', 'iam.admin_principal', 'SELECT')
+       OR NOT has_table_privilege('olga_reader', 'iam.admin_community_access', 'SELECT')
+       OR NOT has_table_privilege('olga_dml_writer', 'iam.admin_event_access', 'SELECT') THEN
+        RAISE EXCEPTION 'administrator table runtime grants are missing';
+    END IF;
+END;
+$$;
+
+COMMENT ON SCHEMA ops IS 'OLGA.SchemaVersion=3.2';
 RESET ROLE;
 COMMIT;

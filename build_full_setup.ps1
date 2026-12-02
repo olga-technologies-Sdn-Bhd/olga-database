@@ -16,6 +16,7 @@ $sections = @(
     @{ Label = 'DATABASE ROLES AND GRANTS'; File = '060_security.sql' },
     @{ Label = 'SOCIAL CAPITAL INDEX'; File = '065_social_capital_index.sql' },
     @{ Label = 'SCI PRODUCT V2'; File = '066_sci_product_v2.sql' },
+    @{ Label = 'COMMUNITY-SCOPED ADMINISTRATION'; File = '067_admin_community.sql' },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()
@@ -24,7 +25,7 @@ $parts.Add(@'
 OLGA Connect Release 1 - PostgreSQL full database setup
 Architecture baseline: Database Architecture and Table-Level Design v2.3 + auditability hardening v2.4
 Implementation baseline: MVP Architecture Implementation Guide v1.0
-Current schema: OLGA.SchemaVersion=3.0
+Current schema: OLGA.SchemaVersion=3.2
 Target: a new, empty PostgreSQL 17 database
 
 This transactional script never drops product tables. Provisional QA notification-policy
