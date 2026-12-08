@@ -4,3 +4,4 @@ __pycache__/
 .env
 *.local.json
 deployment-output/
+provision_admin_portal_access.generated.sql
