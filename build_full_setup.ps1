@@ -13,6 +13,7 @@ $sections = @(
     @{ Label = 'CONTROLLED FUNCTIONS'; File = '040_procedures.sql' },
     @{ Label = 'REFERENCE DATA'; File = '050_seed.sql' },
     @{ Label = 'INDUSTRY QUESTIONNAIRE REFERENCE DATA'; File = '055_industry_questionnaire_seed.sql' },
+    @{ Label = 'ADMIN BOOTSTRAP (OPT-IN)'; File = '057_admin_bootstrap.sql' },
     @{ Label = 'DATABASE ROLES AND GRANTS'; File = '060_security.sql' },
     @{ Label = 'SOCIAL CAPITAL INDEX'; File = '065_social_capital_index.sql' },
     @{ Label = 'SCI PRODUCT V2'; File = '066_sci_product_v2.sql' },
