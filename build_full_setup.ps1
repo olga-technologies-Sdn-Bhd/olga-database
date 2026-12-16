@@ -25,7 +25,7 @@ $parts.Add(@'
 OLGA Connect Release 1 - PostgreSQL full database setup
 Architecture baseline: Database Architecture and Table-Level Design v2.3 + auditability hardening v2.4
 Implementation baseline: MVP Architecture Implementation Guide v1.0
-Current schema: OLGA.SchemaVersion=3.0
+Current schema: OLGA.SchemaVersion=3.1
 Target: a new, empty PostgreSQL 17 database
 
 This transactional script never drops product tables. Provisional QA notification-policy

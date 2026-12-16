@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS iam.admin_principal (
         provider_subject_ciphertext bytea NULL,
         display_name varchar(200) NOT NULL,
         status varchar(16) NOT NULL DEFAULT 'ACTIVE',
+        updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
         row_version bigint NOT NULL DEFAULT 1,
         CONSTRAINT uq_admin_principal_entra_subject UNIQUE (identity_provider, provider_tenant_id, provider_subject_hash)
     );
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS iam.admin_community_access (
         granted_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
         expires_at timestamptz NULL,
         revoked_at timestamptz NULL,
+        updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
         row_version bigint NOT NULL DEFAULT 1
     );
 
@@ -347,6 +349,7 @@ CREATE TABLE IF NOT EXISTS consent.member_consent (
 -- consent.privacy_request: member data access, correction, deletion or consent-support case.
 CREATE TABLE IF NOT EXISTS consent.privacy_request (
         privacy_request_id varchar(64) NOT NULL, -- Case identifier.
+        community_id varchar(64) NOT NULL DEFAULT 'olga' REFERENCES core.community (community_id),
         member_id varchar(64) NOT NULL, -- Requesting member.
         request_type varchar(24) NOT NULL, -- ACCESS, CORRECT, DELETE, EXPORT, CONSENT_SUPPORT.
         status varchar(24) NOT NULL CONSTRAINT df_privacy_request_status DEFAULT ('OPEN'), -- OPEN, VERIFIED, PROCESSING, COMPLETED, REJECTED.
@@ -380,6 +383,7 @@ CREATE TABLE IF NOT EXISTS consent.privacy_request_task (
 -- event.venue: Admin-configured venue and coarse proximity boundary.
 CREATE TABLE IF NOT EXISTS event.venue (
         venue_id varchar(64) NOT NULL, -- venue identifier.
+        community_id varchar(64) NOT NULL DEFAULT 'olga' REFERENCES core.community (community_id),
         name varchar(200) NOT NULL, -- venue name.
         country_code char(2) NOT NULL, -- ISO country.
         region varchar(120) NULL, -- Region/state.
@@ -392,11 +396,51 @@ CREATE TABLE IF NOT EXISTS event.venue (
         row_version bigint NOT NULL DEFAULT 1, -- Optimistic concurrency token; never client supplied.
         CONSTRAINT pk_venue_ PRIMARY KEY (venue_id)
     );
+CREATE TABLE IF NOT EXISTS event.venue_image (
+    venue_image_pk bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    image_id varchar(64) NOT NULL UNIQUE,
+    venue_id varchar(64) NOT NULL REFERENCES event.venue (venue_id),
+    status varchar(16) NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING','APPROVED','REJECTED','FAILED','REMOVED')),
+    content_type varchar(32) NOT NULL CHECK (content_type IN ('image/jpeg','image/png','image/webp')),
+    content_sha256 varchar(64) NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    processed_at timestamptz NULL,
+    row_version bigint NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS ix_venue_image_venue_latest ON event.venue_image (venue_id, venue_image_pk DESC);
+-- event.venue_package: Bookable free-hosting package configured for a venue.
+CREATE TABLE IF NOT EXISTS event.venue_package (
+        venue_package_pk bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
+        venue_package_id varchar(64) NOT NULL,
+        venue_id varchar(64) NOT NULL,
+        name varchar(120) NOT NULL,
+        description varchar(500) NULL,
+        price_minor int NOT NULL,
+        currency char(3) NOT NULL,
+        min_guests smallint NOT NULL,
+        max_guests smallint NOT NULL,
+        status varchar(16) NOT NULL DEFAULT 'ACTIVE',
+        created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        row_version bigint NOT NULL DEFAULT 1,
+        CONSTRAINT pk_venue_package PRIMARY KEY (venue_package_pk),
+        CONSTRAINT ux_venue_package_id UNIQUE (venue_package_id)
+    );
 -- event.event: event/context used for registration, Live Mode and matching.
 CREATE TABLE IF NOT EXISTS event.event (
         event_id varchar(64) NOT NULL, -- Also used as matching context_id.
         community_id varchar(64) NOT NULL, -- FK community.
         venue_id varchar(64) NULL, -- FK venue.
+        host_member_id varchar(64) NULL,
+        origin varchar(16) NOT NULL DEFAULT 'ADMIN',
+        capacity smallint NULL,
+        min_attendees smallint NULL,
+        theme varchar(120) NULL,
+        venue_package_id varchar(64) NULL,
+        custom_venue_text varchar(300) NULL,
+        cancellation_reason varchar(500) NULL,
         name varchar(250) NOT NULL, -- event name.
         description varchar(2000) NULL, -- Admin-managed description.
         starts_at timestamptz NOT NULL, -- UTC start.
@@ -408,6 +452,19 @@ CREATE TABLE IF NOT EXISTS event.event (
         row_version bigint NOT NULL DEFAULT 1, -- Optimistic concurrency token; never client supplied.
         CONSTRAINT pk_event_ PRIMARY KEY (event_id)
     );
+CREATE TABLE IF NOT EXISTS iam.admin_event_access (
+    admin_event_access_id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    admin_principal_id varchar(64) NOT NULL REFERENCES iam.admin_principal (admin_principal_id),
+    event_id varchar(64) NOT NULL REFERENCES event.event (event_id),
+    permission_code varchar(32) NOT NULL CHECK (permission_code IN ('EVENT_REPORT_READ','EVENT_CHECK_IN')),
+    granted_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz NULL,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    row_version bigint NOT NULL DEFAULT 1,
+    UNIQUE (admin_principal_id, event_id, permission_code),
+    CHECK (expires_at > granted_at)
+);
 -- event.event_matching_policy: Versioned event-level eligibility, proximity, ranking and match-alert controls.
 CREATE TABLE IF NOT EXISTS event.event_matching_policy (
         event_matching_policy_id bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL, -- Immutable policy version identifier.
@@ -436,10 +493,11 @@ CREATE TABLE IF NOT EXISTS event.event_registration (
         event_registration_id bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL, -- Internal key.
         event_id varchar(64) NOT NULL, -- FK event.
         member_id varchar(64) NOT NULL, -- FK member.
-        status varchar(24) NOT NULL CONSTRAINT df_event_registration_status DEFAULT ('REGISTERED'), -- INVITED, REGISTERED, CHECKED_IN, CANCELLED.
+        invited_by_member_id varchar(64) NULL,
+        status varchar(24) NOT NULL CONSTRAINT df_event_registration_status DEFAULT ('REGISTERED'), -- INVITED, REGISTERED, CHECKED_IN, DECLINED, CANCELLED.
         registered_at timestamptz NOT NULL CONSTRAINT df_event_registration_registered_at DEFAULT (CURRENT_TIMESTAMP), -- Registration time.
         checked_in_at timestamptz NULL, -- event check-in time.
-        source varchar(24) NOT NULL CONSTRAINT df_event_registration_source DEFAULT ('APP'), -- APP, ADMIN, IMPORT.
+        source varchar(24) NOT NULL CONSTRAINT df_event_registration_source DEFAULT ('APP'), -- APP, ADMIN, IMPORT, HOST_INVITE.
         created_at timestamptz NOT NULL CONSTRAINT df_event_registration_created_at DEFAULT (CURRENT_TIMESTAMP), -- UTC creation time.
         updated_at timestamptz NOT NULL CONSTRAINT df_event_registration_updated_at DEFAULT (CURRENT_TIMESTAMP), -- UTC last material update time.
         row_version bigint NOT NULL DEFAULT 1, -- Optimistic concurrency token; never client supplied.
@@ -893,6 +951,7 @@ CREATE TABLE IF NOT EXISTS nlp.evaluation_run (
 -- moderation.moderation_case: Unified case for member reports, content flags and account review.
 CREATE TABLE IF NOT EXISTS moderation.moderation_case (
         moderation_case_id varchar(64) NOT NULL, -- Case identifier.
+        community_id varchar(64) NOT NULL DEFAULT 'olga' REFERENCES core.community (community_id),
         source_type varchar(32) NOT NULL, -- MEMBER_REPORT, AUTO_SCAN, ADMIN_REVIEW.
         source_id varchar(64) NULL, -- Source record identifier.
         subject_member_id varchar(64) NULL, -- member under review.
@@ -901,6 +960,8 @@ CREATE TABLE IF NOT EXISTS moderation.moderation_case (
         priority varchar(16) NOT NULL CONSTRAINT df_moderation_case_priority DEFAULT ('NORMAL'), -- LOW, NORMAL, HIGH, URGENT.
         status varchar(24) NOT NULL CONSTRAINT df_moderation_case_status DEFAULT ('OPEN'), -- OPEN, TRIAGED, ACTIONED, CLOSED.
         assigned_to varchar(64) NULL, -- Moderator.
+        assigned_admin_principal_id varchar(64) NULL REFERENCES iam.admin_principal (admin_principal_id),
+        escalated_at timestamptz NULL,
         closed_at timestamptz NULL, -- Closure time.
         created_at timestamptz NOT NULL CONSTRAINT df_moderation_case_created_at DEFAULT (CURRENT_TIMESTAMP), -- UTC creation time.
         updated_at timestamptz NOT NULL CONSTRAINT df_moderation_case_updated_at DEFAULT (CURRENT_TIMESTAMP), -- UTC last material update time.
@@ -1013,6 +1074,7 @@ CREATE TABLE IF NOT EXISTS ops.idempotency_record (
         request_hash char(64) NOT NULL, -- Detect key reuse with different body.
         status_code smallint NULL, -- Cached response status.
         response_ref varchar(1000) NULL, -- Bounded response or resource reference.
+        response_body text NULL, -- Original response from a completed event command.
         created_at timestamptz NOT NULL CONSTRAINT df_idempotency_record_created_at DEFAULT (CURRENT_TIMESTAMP), -- First request.
         expires_at timestamptz NOT NULL, -- Purge time.
         CONSTRAINT pk_idempotency_record_ PRIMARY KEY (scope, actor_id, idempotency_key)

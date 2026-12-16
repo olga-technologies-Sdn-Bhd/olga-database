@@ -30,9 +30,14 @@ SELECT ops.add_constraint_if_missing('consent', 'privacy_request', 'fk_privacy_r
 SELECT ops.add_constraint_if_missing('consent', 'privacy_request', 'fk_privacy_request_result_file_asset_id', $constraint$FOREIGN KEY (result_file_asset_id) REFERENCES storage.file_asset (file_asset_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event', 'fk_event_community_id', $constraint$FOREIGN KEY (community_id) REFERENCES core.community (community_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event', 'fk_event_venue_id', $constraint$FOREIGN KEY (venue_id) REFERENCES event.venue (venue_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'venue_package', 'fk_venue_package_venue', $constraint$FOREIGN KEY (venue_id) REFERENCES event.venue (venue_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event', 'fk_event_host_member_id', $constraint$FOREIGN KEY (host_member_id) REFERENCES iam.member (member_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'venue_package', 'ux_venue_package_id_venue', $constraint$UNIQUE (venue_package_id, venue_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event', 'fk_event_venue_package_id', $constraint$FOREIGN KEY (venue_package_id, venue_id) REFERENCES event.venue_package (venue_package_id, venue_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_matching_policy', 'fk_event_matching_policy_event_id', $constraint$FOREIGN KEY (event_id) REFERENCES event.event (event_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_registration', 'fk_event_registration_event_id', $constraint$FOREIGN KEY (event_id) REFERENCES event.event (event_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_registration', 'fk_event_registration_member_id', $constraint$FOREIGN KEY (member_id) REFERENCES iam.member (member_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event_registration', 'fk_event_registration_invited_by_member_id', $constraint$FOREIGN KEY (invited_by_member_id) REFERENCES iam.member (member_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'fk_live_mode_session_event_id', $constraint$FOREIGN KEY (event_id) REFERENCES event.event (event_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'fk_live_mode_session_member_id', $constraint$FOREIGN KEY (member_id) REFERENCES iam.member (member_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'fk_live_mode_session_consent_record_id', $constraint$FOREIGN KEY (consent_record_id) REFERENCES consent.member_consent (member_consent_id)$constraint$);
@@ -129,7 +134,10 @@ SELECT ops.add_constraint_if_missing('consent', 'member_consent', 'ck_member_con
 SELECT ops.add_constraint_if_missing('event', 'event', 'ck_event_status', $constraint$CHECK (status IN ('DRAFT','PUBLISHED','ACTIVE','COMPLETED','CANCELLED'))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_matching_policy', 'ck_event_matching_policy_status', $constraint$CHECK (status IN ('DRAFT','ACTIVE','RETIRED'))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_matching_policy', 'ck_event_matching_policy_proximity_mode', $constraint$CHECK (proximity_mode IN ('NONE','VENUE','COARSE_CELL'))$constraint$);
-SELECT ops.add_constraint_if_missing('event', 'event_registration', 'ck_event_registration_status', $constraint$CHECK (status IN ('INVITED','REGISTERED','CHECKED_IN','CANCELLED'))$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event_registration', 'ck_event_registration_status', $constraint$CHECK (status IN ('INVITED','REGISTERED','CHECKED_IN','DECLINED','CANCELLED'))$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event_registration', 'ck_event_registration_source', $constraint$CHECK (source IN ('APP','ADMIN','IMPORT','HOST_INVITE'))$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'venue_package', 'ck_venue_package_values', $constraint$CHECK (price_minor >= 0 AND min_guests > 0 AND max_guests >= min_guests AND currency ~ '^[A-Z]{3}$' AND status IN ('ACTIVE','RETIRED'))$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event', 'ck_event_hosting_values', $constraint$CHECK (origin IN ('ADMIN','MEMBER') AND (origin <> 'MEMBER' OR host_member_id IS NOT NULL) AND (capacity IS NULL OR capacity > 0) AND (min_attendees IS NULL OR (min_attendees > 0 AND capacity IS NOT NULL AND min_attendees <= capacity)) AND (venue_package_id IS NULL OR venue_id IS NOT NULL))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'ck_live_mode_session_status', $constraint$CHECK (status IN ('ACTIVE','DISABLED','EXPIRED'))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'ck_live_mode_session_dates', $constraint$CHECK (active_until > activated_at AND (disabled_at IS NULL OR disabled_at >= activated_at))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'venue', 'ck_venue_status', $constraint$CHECK (status IN ('ACTIVE','RETIRED'))$constraint$);
@@ -216,6 +224,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_evaluation_dataset_name_version ON nlp.eval
 CREATE INDEX IF NOT EXISTS ix_member_community_status ON iam.member (community_id, status);
 CREATE INDEX IF NOT EXISTS ix_member_profile_discovery ON core.member_profile (profile_status, visibility, updated_at);
 CREATE INDEX IF NOT EXISTS ix_event_community_status_start ON event.event (community_id, status, starts_at);
+CREATE INDEX IF NOT EXISTS ix_admin_event_page ON event.event (community_id, starts_at DESC, event_id DESC);
+CREATE INDEX IF NOT EXISTS ix_admin_report_page ON moderation.moderation_case (community_id, created_at DESC, moderation_case_id DESC);
+CREATE INDEX IF NOT EXISTS ix_admin_audit_page ON ops.audit_event (community_id, occurred_at DESC, audit_event_id DESC);
 CREATE INDEX IF NOT EXISTS ix_event_presence_cell_expiry ON event.event_presence (coarse_cell, expires_at);
 CREATE INDEX IF NOT EXISTS ix_connection_request_recipient_status_expiry ON social.connection_request (recipient_member_id, status, expires_at, created_at);
 CREATE INDEX IF NOT EXISTS ix_message_conversation_sequence ON chat.message (conversation_id, server_sequence);
@@ -284,7 +295,7 @@ SELECT ops.add_constraint_if_missing('storage', 'file_asset', 'ck_file_asset_pur
 SELECT ops.add_constraint_if_missing('storage', 'file_asset', 'ck_file_asset_classification', $constraint$CHECK (classification IN ('INTERNAL','CONFIDENTIAL','RESTRICTED','HIGHLY_RESTRICTED'))$constraint$);
 SELECT ops.add_constraint_if_missing('storage', 'file_asset', 'ck_file_asset_lifecycle', $constraint$CHECK (size_bytes >= 0 AND scan_status IN ('PENDING','CLEAN','REJECTED','ERROR') AND lifecycle_status IN ('UPLOADING','AVAILABLE','QUARANTINED','DELETED','EXPIRED') AND (lifecycle_status <> 'AVAILABLE' OR scan_status = 'CLEAN') AND (lifecycle_status NOT IN ('DELETED','EXPIRED') OR deleted_at IS NOT NULL))$constraint$);
 SELECT ops.add_constraint_if_missing('storage', 'file_asset_link', 'ck_file_asset_link_values', $constraint$CHECK (resource_type IN ('MESSAGE','MEMBER_VERIFICATION','PRIVACY_REQUEST','EVALUATION_RUN') AND relationship_type IN ('PRIMARY','EVIDENCE','RESULT','REPORT'))$constraint$);
-SELECT ops.add_constraint_if_missing('ops', 'sync_change', 'ck_sync_change_values', $constraint$CHECK (change_type IN ('UPSERT','DELETE') AND resource_type IN ('PROFILE','MATCH','REQUEST','CONVERSATION','MESSAGE','NOTIFICATION') AND expires_at > occurred_at)$constraint$);
+SELECT ops.add_constraint_if_missing('ops', 'sync_change', 'ck_sync_change_values', $constraint$CHECK (change_type IN ('UPSERT','DELETE') AND resource_type IN ('PROFILE','MATCH','REQUEST','CONVERSATION','MESSAGE','NOTIFICATION','EVENT','EVENT_REGISTRATION','CONSENT','LIVE_MODE','CONNECTION','PRIVACY_REQUEST') AND expires_at > occurred_at)$constraint$);
 SELECT ops.add_constraint_if_missing('ops', 'idempotency_record', 'ck_idempotency_record_completion', $constraint$CHECK (expires_at > created_at AND (status_code IS NULL OR status_code BETWEEN 100 AND 599) AND ((status_code IS NULL) = (response_ref IS NULL)))$constraint$);
 SELECT ops.add_constraint_if_missing('ops', 'retention_policy', 'ck_retention_policy_values', $constraint$CHECK (policy_version > 0 AND retention_days >= 0 AND status IN ('DRAFT','ACTIVE','RETIRED') AND disposition_action IN ('DELETE','ANONYMIZE','ARCHIVE') AND (effective_to IS NULL OR effective_to > effective_from))$constraint$);
 SELECT ops.add_constraint_if_missing('ops', 'retention_execution', 'ck_retention_execution_values', $constraint$CHECK (scope_end > scope_start AND status IN ('RUNNING','SUCCEEDED','PARTIAL','FAILED') AND examined_count >= 0 AND disposed_count >= 0 AND skipped_hold_count >= 0 AND disposed_count + skipped_hold_count <= examined_count AND (status = 'RUNNING' OR completed_at IS NOT NULL))$constraint$);
@@ -348,6 +359,8 @@ CREATE INDEX IF NOT EXISTS ix_event_venue_id_starts_at ON event.event (venue_id,
 CREATE INDEX IF NOT EXISTS ix_event_matching_policy_status_effective_from_effective_to ON event.event_matching_policy (status, effective_from, effective_to);
 CREATE INDEX IF NOT EXISTS ix_event_registration_member_id_status ON event.event_registration (member_id, status);
 CREATE INDEX IF NOT EXISTS ix_event_registration_event_id_status ON event.event_registration (event_id, status);
+CREATE INDEX IF NOT EXISTS ix_event_host_member_starts_at ON event.event (host_member_id, starts_at) WHERE host_member_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_venue_package_venue_status ON event.venue_package (venue_id, status);
 CREATE INDEX IF NOT EXISTS ix_live_mode_session_event_id_status_active_until ON event.live_mode_session (event_id, status, active_until);
 CREATE INDEX IF NOT EXISTS ix_live_mode_session_member_id_status ON event.live_mode_session (member_id, status);
 CREATE INDEX IF NOT EXISTS ix_event_presence_live_session_id_observed_at ON event.event_presence (live_session_id, observed_at);

@@ -15,8 +15,8 @@ schemas inside one database.
   database that previously ran only the older full setup.
 - `OLGA_Connect_PostgreSQL_Full_Setup.sql`: generated, transactional setup for a new database.
 - `migrations/003_v2_4_to_v2_5_profile_image.sql` through
-  `migrations/008_v2_9_to_v3_0_sci_product.sql`: ordered, rerunnable upgrades for databases
-  created from an older schema baseline. The current generated full setup already creates v3.0.
+  `migrations/010_v3_0_to_v3_1_member_event_hosting.sql`: ordered, rerunnable upgrades for databases
+  created from an older schema baseline. The current generated full setup already creates v3.1.
 - `deploy_dbeaver.sql` and `deploy_dbeaver_prd.sql`: optional DBeaver database-name guards for
   `olga_connect_dev` and `olga_connect_prod`.
 - `migrate_dev_roles.sql`: one-time, data-preserving migration from the former service roles to
@@ -53,8 +53,26 @@ schemas inside one database.
 
 Follow [the DBeaver runbook](docs/dbeaver-deployment.md). The normal deployment artifact is
 `OLGA_Connect_PostgreSQL_Full_Setup.sql`; execute it as a script, not as individual statements.
-It creates the current v3.0 schema. Do not run historical migrations after a successful current
+It creates the current v3.1 schema. Do not run historical migrations after a successful current
 full setup.
+
+For an existing v3.0 database, execute `migrations/010_v3_0_to_v3_1_member_event_hosting.sql`.
+Apply the migration before deploying the matching Core API and worker. It adds Phase 1 member
+hosting, venue packages, invitation notifications, and durable responses for retried event writes.
+Minimum-attendance auto-cancellation requires a separate product decision.
+
+For an existing v3.1 database, execute `migrations/011_event_change_notifications.sql` before
+deploying the Core API and worker that handle admin cancellations. It adds the cancellation reason
+and the in-app policies for cancellation and schedule or venue changes. A new database initialized
+with the current full setup already includes both changes.
+
+Apply `migrations/012_venue_images.sql` after `011` and before enabling the venue photo endpoints.
+The upgrade backfills ownership for legacy venues and cases. If it reports ambiguous ownership,
+assign the affected records to their actual companies before retrying.
+The Core API and worker must have their existing event-schema privileges and access to the private
+profile-image quarantine and derivative containers. The worker uses the existing content-scan queue.
+After `012`, apply `migrations/013_moderation_case_ownership.sql` before deploying Core with the
+Safety & moderation assignment and escalation workflow.
 
 For an existing development database at v2.8, execute
 `migrations/007_v2_8_to_v2_9_social_capital_index.sql` as the migration identity. The migration is

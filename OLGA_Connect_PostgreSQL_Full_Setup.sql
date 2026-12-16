@@ -2,7 +2,7 @@
 OLGA Connect Release 1 - PostgreSQL full database setup
 Architecture baseline: Database Architecture and Table-Level Design v2.3 + auditability hardening v2.4
 Implementation baseline: MVP Architecture Implementation Guide v1.0
-Current schema: OLGA.SchemaVersion=3.0
+Current schema: OLGA.SchemaVersion=3.1
 Target: a new, empty PostgreSQL 17 database
 
 This transactional script never drops product tables. Provisional QA notification-policy
@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS iam.admin_principal (
         provider_subject_ciphertext bytea NULL,
         display_name varchar(200) NOT NULL,
         status varchar(16) NOT NULL DEFAULT 'ACTIVE',
+        updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
         row_version bigint NOT NULL DEFAULT 1,
         CONSTRAINT uq_admin_principal_entra_subject UNIQUE (identity_provider, provider_tenant_id, provider_subject_hash)
     );
@@ -119,6 +120,7 @@ CREATE TABLE IF NOT EXISTS iam.admin_community_access (
         granted_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
         expires_at timestamptz NULL,
         revoked_at timestamptz NULL,
+        updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
         row_version bigint NOT NULL DEFAULT 1
     );
 
@@ -434,6 +436,7 @@ CREATE TABLE IF NOT EXISTS consent.member_consent (
 -- consent.privacy_request: member data access, correction, deletion or consent-support case.
 CREATE TABLE IF NOT EXISTS consent.privacy_request (
         privacy_request_id varchar(64) NOT NULL, -- Case identifier.
+        community_id varchar(64) NOT NULL DEFAULT 'olga' REFERENCES core.community (community_id),
         member_id varchar(64) NOT NULL, -- Requesting member.
         request_type varchar(24) NOT NULL, -- ACCESS, CORRECT, DELETE, EXPORT, CONSENT_SUPPORT.
         status varchar(24) NOT NULL CONSTRAINT df_privacy_request_status DEFAULT ('OPEN'), -- OPEN, VERIFIED, PROCESSING, COMPLETED, REJECTED.
@@ -467,6 +470,7 @@ CREATE TABLE IF NOT EXISTS consent.privacy_request_task (
 -- event.venue: Admin-configured venue and coarse proximity boundary.
 CREATE TABLE IF NOT EXISTS event.venue (
         venue_id varchar(64) NOT NULL, -- venue identifier.
+        community_id varchar(64) NOT NULL DEFAULT 'olga' REFERENCES core.community (community_id),
         name varchar(200) NOT NULL, -- venue name.
         country_code char(2) NOT NULL, -- ISO country.
         region varchar(120) NULL, -- Region/state.
@@ -479,11 +483,51 @@ CREATE TABLE IF NOT EXISTS event.venue (
         row_version bigint NOT NULL DEFAULT 1, -- Optimistic concurrency token; never client supplied.
         CONSTRAINT pk_venue_ PRIMARY KEY (venue_id)
     );
+CREATE TABLE IF NOT EXISTS event.venue_image (
+    venue_image_pk bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    image_id varchar(64) NOT NULL UNIQUE,
+    venue_id varchar(64) NOT NULL REFERENCES event.venue (venue_id),
+    status varchar(16) NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING','APPROVED','REJECTED','FAILED','REMOVED')),
+    content_type varchar(32) NOT NULL CHECK (content_type IN ('image/jpeg','image/png','image/webp')),
+    content_sha256 varchar(64) NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    processed_at timestamptz NULL,
+    row_version bigint NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS ix_venue_image_venue_latest ON event.venue_image (venue_id, venue_image_pk DESC);
+-- event.venue_package: Bookable free-hosting package configured for a venue.
+CREATE TABLE IF NOT EXISTS event.venue_package (
+        venue_package_pk bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
+        venue_package_id varchar(64) NOT NULL,
+        venue_id varchar(64) NOT NULL,
+        name varchar(120) NOT NULL,
+        description varchar(500) NULL,
+        price_minor int NOT NULL,
+        currency char(3) NOT NULL,
+        min_guests smallint NOT NULL,
+        max_guests smallint NOT NULL,
+        status varchar(16) NOT NULL DEFAULT 'ACTIVE',
+        created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        row_version bigint NOT NULL DEFAULT 1,
+        CONSTRAINT pk_venue_package PRIMARY KEY (venue_package_pk),
+        CONSTRAINT ux_venue_package_id UNIQUE (venue_package_id)
+    );
 -- event.event: event/context used for registration, Live Mode and matching.
 CREATE TABLE IF NOT EXISTS event.event (
         event_id varchar(64) NOT NULL, -- Also used as matching context_id.
         community_id varchar(64) NOT NULL, -- FK community.
         venue_id varchar(64) NULL, -- FK venue.
+        host_member_id varchar(64) NULL,
+        origin varchar(16) NOT NULL DEFAULT 'ADMIN',
+        capacity smallint NULL,
+        min_attendees smallint NULL,
+        theme varchar(120) NULL,
+        venue_package_id varchar(64) NULL,
+        custom_venue_text varchar(300) NULL,
+        cancellation_reason varchar(500) NULL,
         name varchar(250) NOT NULL, -- event name.
         description varchar(2000) NULL, -- Admin-managed description.
         starts_at timestamptz NOT NULL, -- UTC start.
@@ -495,6 +539,19 @@ CREATE TABLE IF NOT EXISTS event.event (
         row_version bigint NOT NULL DEFAULT 1, -- Optimistic concurrency token; never client supplied.
         CONSTRAINT pk_event_ PRIMARY KEY (event_id)
     );
+CREATE TABLE IF NOT EXISTS iam.admin_event_access (
+    admin_event_access_id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    admin_principal_id varchar(64) NOT NULL REFERENCES iam.admin_principal (admin_principal_id),
+    event_id varchar(64) NOT NULL REFERENCES event.event (event_id),
+    permission_code varchar(32) NOT NULL CHECK (permission_code IN ('EVENT_REPORT_READ','EVENT_CHECK_IN')),
+    granted_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at timestamptz NOT NULL,
+    revoked_at timestamptz NULL,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    row_version bigint NOT NULL DEFAULT 1,
+    UNIQUE (admin_principal_id, event_id, permission_code),
+    CHECK (expires_at > granted_at)
+);
 -- event.event_matching_policy: Versioned event-level eligibility, proximity, ranking and match-alert controls.
 CREATE TABLE IF NOT EXISTS event.event_matching_policy (
         event_matching_policy_id bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL, -- Immutable policy version identifier.
@@ -523,10 +580,11 @@ CREATE TABLE IF NOT EXISTS event.event_registration (
         event_registration_id bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL, -- Internal key.
         event_id varchar(64) NOT NULL, -- FK event.
         member_id varchar(64) NOT NULL, -- FK member.
-        status varchar(24) NOT NULL CONSTRAINT df_event_registration_status DEFAULT ('REGISTERED'), -- INVITED, REGISTERED, CHECKED_IN, CANCELLED.
+        invited_by_member_id varchar(64) NULL,
+        status varchar(24) NOT NULL CONSTRAINT df_event_registration_status DEFAULT ('REGISTERED'), -- INVITED, REGISTERED, CHECKED_IN, DECLINED, CANCELLED.
         registered_at timestamptz NOT NULL CONSTRAINT df_event_registration_registered_at DEFAULT (CURRENT_TIMESTAMP), -- Registration time.
         checked_in_at timestamptz NULL, -- event check-in time.
-        source varchar(24) NOT NULL CONSTRAINT df_event_registration_source DEFAULT ('APP'), -- APP, ADMIN, IMPORT.
+        source varchar(24) NOT NULL CONSTRAINT df_event_registration_source DEFAULT ('APP'), -- APP, ADMIN, IMPORT, HOST_INVITE.
         created_at timestamptz NOT NULL CONSTRAINT df_event_registration_created_at DEFAULT (CURRENT_TIMESTAMP), -- UTC creation time.
         updated_at timestamptz NOT NULL CONSTRAINT df_event_registration_updated_at DEFAULT (CURRENT_TIMESTAMP), -- UTC last material update time.
         row_version bigint NOT NULL DEFAULT 1, -- Optimistic concurrency token; never client supplied.
@@ -980,6 +1038,7 @@ CREATE TABLE IF NOT EXISTS nlp.evaluation_run (
 -- moderation.moderation_case: Unified case for member reports, content flags and account review.
 CREATE TABLE IF NOT EXISTS moderation.moderation_case (
         moderation_case_id varchar(64) NOT NULL, -- Case identifier.
+        community_id varchar(64) NOT NULL DEFAULT 'olga' REFERENCES core.community (community_id),
         source_type varchar(32) NOT NULL, -- MEMBER_REPORT, AUTO_SCAN, ADMIN_REVIEW.
         source_id varchar(64) NULL, -- Source record identifier.
         subject_member_id varchar(64) NULL, -- member under review.
@@ -988,6 +1047,8 @@ CREATE TABLE IF NOT EXISTS moderation.moderation_case (
         priority varchar(16) NOT NULL CONSTRAINT df_moderation_case_priority DEFAULT ('NORMAL'), -- LOW, NORMAL, HIGH, URGENT.
         status varchar(24) NOT NULL CONSTRAINT df_moderation_case_status DEFAULT ('OPEN'), -- OPEN, TRIAGED, ACTIONED, CLOSED.
         assigned_to varchar(64) NULL, -- Moderator.
+        assigned_admin_principal_id varchar(64) NULL REFERENCES iam.admin_principal (admin_principal_id),
+        escalated_at timestamptz NULL,
         closed_at timestamptz NULL, -- Closure time.
         created_at timestamptz NOT NULL CONSTRAINT df_moderation_case_created_at DEFAULT (CURRENT_TIMESTAMP), -- UTC creation time.
         updated_at timestamptz NOT NULL CONSTRAINT df_moderation_case_updated_at DEFAULT (CURRENT_TIMESTAMP), -- UTC last material update time.
@@ -1100,6 +1161,7 @@ CREATE TABLE IF NOT EXISTS ops.idempotency_record (
         request_hash char(64) NOT NULL, -- Detect key reuse with different body.
         status_code smallint NULL, -- Cached response status.
         response_ref varchar(1000) NULL, -- Bounded response or resource reference.
+        response_body text NULL, -- Original response from a completed event command.
         created_at timestamptz NOT NULL CONSTRAINT df_idempotency_record_created_at DEFAULT (CURRENT_TIMESTAMP), -- First request.
         expires_at timestamptz NOT NULL, -- Purge time.
         CONSTRAINT pk_idempotency_record_ PRIMARY KEY (scope, actor_id, idempotency_key)
@@ -1453,9 +1515,14 @@ SELECT ops.add_constraint_if_missing('consent', 'privacy_request', 'fk_privacy_r
 SELECT ops.add_constraint_if_missing('consent', 'privacy_request', 'fk_privacy_request_result_file_asset_id', $constraint$FOREIGN KEY (result_file_asset_id) REFERENCES storage.file_asset (file_asset_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event', 'fk_event_community_id', $constraint$FOREIGN KEY (community_id) REFERENCES core.community (community_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event', 'fk_event_venue_id', $constraint$FOREIGN KEY (venue_id) REFERENCES event.venue (venue_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'venue_package', 'fk_venue_package_venue', $constraint$FOREIGN KEY (venue_id) REFERENCES event.venue (venue_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event', 'fk_event_host_member_id', $constraint$FOREIGN KEY (host_member_id) REFERENCES iam.member (member_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'venue_package', 'ux_venue_package_id_venue', $constraint$UNIQUE (venue_package_id, venue_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event', 'fk_event_venue_package_id', $constraint$FOREIGN KEY (venue_package_id, venue_id) REFERENCES event.venue_package (venue_package_id, venue_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_matching_policy', 'fk_event_matching_policy_event_id', $constraint$FOREIGN KEY (event_id) REFERENCES event.event (event_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_registration', 'fk_event_registration_event_id', $constraint$FOREIGN KEY (event_id) REFERENCES event.event (event_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_registration', 'fk_event_registration_member_id', $constraint$FOREIGN KEY (member_id) REFERENCES iam.member (member_id)$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event_registration', 'fk_event_registration_invited_by_member_id', $constraint$FOREIGN KEY (invited_by_member_id) REFERENCES iam.member (member_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'fk_live_mode_session_event_id', $constraint$FOREIGN KEY (event_id) REFERENCES event.event (event_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'fk_live_mode_session_member_id', $constraint$FOREIGN KEY (member_id) REFERENCES iam.member (member_id)$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'fk_live_mode_session_consent_record_id', $constraint$FOREIGN KEY (consent_record_id) REFERENCES consent.member_consent (member_consent_id)$constraint$);
@@ -1552,7 +1619,10 @@ SELECT ops.add_constraint_if_missing('consent', 'member_consent', 'ck_member_con
 SELECT ops.add_constraint_if_missing('event', 'event', 'ck_event_status', $constraint$CHECK (status IN ('DRAFT','PUBLISHED','ACTIVE','COMPLETED','CANCELLED'))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_matching_policy', 'ck_event_matching_policy_status', $constraint$CHECK (status IN ('DRAFT','ACTIVE','RETIRED'))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'event_matching_policy', 'ck_event_matching_policy_proximity_mode', $constraint$CHECK (proximity_mode IN ('NONE','VENUE','COARSE_CELL'))$constraint$);
-SELECT ops.add_constraint_if_missing('event', 'event_registration', 'ck_event_registration_status', $constraint$CHECK (status IN ('INVITED','REGISTERED','CHECKED_IN','CANCELLED'))$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event_registration', 'ck_event_registration_status', $constraint$CHECK (status IN ('INVITED','REGISTERED','CHECKED_IN','DECLINED','CANCELLED'))$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event_registration', 'ck_event_registration_source', $constraint$CHECK (source IN ('APP','ADMIN','IMPORT','HOST_INVITE'))$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'venue_package', 'ck_venue_package_values', $constraint$CHECK (price_minor >= 0 AND min_guests > 0 AND max_guests >= min_guests AND currency ~ '^[A-Z]{3}$' AND status IN ('ACTIVE','RETIRED'))$constraint$);
+SELECT ops.add_constraint_if_missing('event', 'event', 'ck_event_hosting_values', $constraint$CHECK (origin IN ('ADMIN','MEMBER') AND (origin <> 'MEMBER' OR host_member_id IS NOT NULL) AND (capacity IS NULL OR capacity > 0) AND (min_attendees IS NULL OR (min_attendees > 0 AND capacity IS NOT NULL AND min_attendees <= capacity)) AND (venue_package_id IS NULL OR venue_id IS NOT NULL))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'ck_live_mode_session_status', $constraint$CHECK (status IN ('ACTIVE','DISABLED','EXPIRED'))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'live_mode_session', 'ck_live_mode_session_dates', $constraint$CHECK (active_until > activated_at AND (disabled_at IS NULL OR disabled_at >= activated_at))$constraint$);
 SELECT ops.add_constraint_if_missing('event', 'venue', 'ck_venue_status', $constraint$CHECK (status IN ('ACTIVE','RETIRED'))$constraint$);
@@ -1639,6 +1709,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_evaluation_dataset_name_version ON nlp.eval
 CREATE INDEX IF NOT EXISTS ix_member_community_status ON iam.member (community_id, status);
 CREATE INDEX IF NOT EXISTS ix_member_profile_discovery ON core.member_profile (profile_status, visibility, updated_at);
 CREATE INDEX IF NOT EXISTS ix_event_community_status_start ON event.event (community_id, status, starts_at);
+CREATE INDEX IF NOT EXISTS ix_admin_event_page ON event.event (community_id, starts_at DESC, event_id DESC);
+CREATE INDEX IF NOT EXISTS ix_admin_report_page ON moderation.moderation_case (community_id, created_at DESC, moderation_case_id DESC);
+CREATE INDEX IF NOT EXISTS ix_admin_audit_page ON ops.audit_event (community_id, occurred_at DESC, audit_event_id DESC);
 CREATE INDEX IF NOT EXISTS ix_event_presence_cell_expiry ON event.event_presence (coarse_cell, expires_at);
 CREATE INDEX IF NOT EXISTS ix_connection_request_recipient_status_expiry ON social.connection_request (recipient_member_id, status, expires_at, created_at);
 CREATE INDEX IF NOT EXISTS ix_message_conversation_sequence ON chat.message (conversation_id, server_sequence);
@@ -1707,7 +1780,7 @@ SELECT ops.add_constraint_if_missing('storage', 'file_asset', 'ck_file_asset_pur
 SELECT ops.add_constraint_if_missing('storage', 'file_asset', 'ck_file_asset_classification', $constraint$CHECK (classification IN ('INTERNAL','CONFIDENTIAL','RESTRICTED','HIGHLY_RESTRICTED'))$constraint$);
 SELECT ops.add_constraint_if_missing('storage', 'file_asset', 'ck_file_asset_lifecycle', $constraint$CHECK (size_bytes >= 0 AND scan_status IN ('PENDING','CLEAN','REJECTED','ERROR') AND lifecycle_status IN ('UPLOADING','AVAILABLE','QUARANTINED','DELETED','EXPIRED') AND (lifecycle_status <> 'AVAILABLE' OR scan_status = 'CLEAN') AND (lifecycle_status NOT IN ('DELETED','EXPIRED') OR deleted_at IS NOT NULL))$constraint$);
 SELECT ops.add_constraint_if_missing('storage', 'file_asset_link', 'ck_file_asset_link_values', $constraint$CHECK (resource_type IN ('MESSAGE','MEMBER_VERIFICATION','PRIVACY_REQUEST','EVALUATION_RUN') AND relationship_type IN ('PRIMARY','EVIDENCE','RESULT','REPORT'))$constraint$);
-SELECT ops.add_constraint_if_missing('ops', 'sync_change', 'ck_sync_change_values', $constraint$CHECK (change_type IN ('UPSERT','DELETE') AND resource_type IN ('PROFILE','MATCH','REQUEST','CONVERSATION','MESSAGE','NOTIFICATION') AND expires_at > occurred_at)$constraint$);
+SELECT ops.add_constraint_if_missing('ops', 'sync_change', 'ck_sync_change_values', $constraint$CHECK (change_type IN ('UPSERT','DELETE') AND resource_type IN ('PROFILE','MATCH','REQUEST','CONVERSATION','MESSAGE','NOTIFICATION','EVENT','EVENT_REGISTRATION','CONSENT','LIVE_MODE','CONNECTION','PRIVACY_REQUEST') AND expires_at > occurred_at)$constraint$);
 SELECT ops.add_constraint_if_missing('ops', 'idempotency_record', 'ck_idempotency_record_completion', $constraint$CHECK (expires_at > created_at AND (status_code IS NULL OR status_code BETWEEN 100 AND 599) AND ((status_code IS NULL) = (response_ref IS NULL)))$constraint$);
 SELECT ops.add_constraint_if_missing('ops', 'retention_policy', 'ck_retention_policy_values', $constraint$CHECK (policy_version > 0 AND retention_days >= 0 AND status IN ('DRAFT','ACTIVE','RETIRED') AND disposition_action IN ('DELETE','ANONYMIZE','ARCHIVE') AND (effective_to IS NULL OR effective_to > effective_from))$constraint$);
 SELECT ops.add_constraint_if_missing('ops', 'retention_execution', 'ck_retention_execution_values', $constraint$CHECK (scope_end > scope_start AND status IN ('RUNNING','SUCCEEDED','PARTIAL','FAILED') AND examined_count >= 0 AND disposed_count >= 0 AND skipped_hold_count >= 0 AND disposed_count + skipped_hold_count <= examined_count AND (status = 'RUNNING' OR completed_at IS NOT NULL))$constraint$);
@@ -1771,6 +1844,8 @@ CREATE INDEX IF NOT EXISTS ix_event_venue_id_starts_at ON event.event (venue_id,
 CREATE INDEX IF NOT EXISTS ix_event_matching_policy_status_effective_from_effective_to ON event.event_matching_policy (status, effective_from, effective_to);
 CREATE INDEX IF NOT EXISTS ix_event_registration_member_id_status ON event.event_registration (member_id, status);
 CREATE INDEX IF NOT EXISTS ix_event_registration_event_id_status ON event.event_registration (event_id, status);
+CREATE INDEX IF NOT EXISTS ix_event_host_member_starts_at ON event.event (host_member_id, starts_at) WHERE host_member_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_venue_package_venue_status ON event.venue_package (venue_id, status);
 CREATE INDEX IF NOT EXISTS ix_live_mode_session_event_id_status_active_until ON event.live_mode_session (event_id, status, active_until);
 CREATE INDEX IF NOT EXISTS ix_live_mode_session_member_id_status ON event.live_mode_session (member_id, status);
 CREATE INDEX IF NOT EXISTS ix_event_presence_live_session_id_observed_at ON event.event_presence (live_session_id, observed_at);
@@ -6679,13 +6754,23 @@ END;
 $sci_v2_verify$;
 
 -- ======================== VERIFICATION ========================
+INSERT INTO notification.notification_policy (
+    community_id, purpose_code, channel, policy_version, status, member_opt_out_allowed,
+    quiet_hours_behavior, dedupe_window_seconds, max_per_hour, max_per_day, max_per_week,
+    rate_limit_bypass, max_attempts, retry_schedule_seconds, ttl_minutes, effective_from
+)
+SELECT NULL, purpose_code, 'IN_APP', 1, 'ACTIVE', true,
+    'BYPASS', 300, 32767, 32767, 32767, true, 3, '60,300,1800', 10080, CURRENT_TIMESTAMP
+FROM (VALUES ('HOSTED_EVENT_INVITATION'), ('EVENT_CANCELLED'), ('EVENT_DETAILS_CHANGED')) AS purposes(purpose_code)
+ON CONFLICT (community_id, purpose_code, channel, policy_version) DO NOTHING;
+
 DO $$
 DECLARE
     expected_tables text[] := ARRAY[
         'core.community','core.organization','core.organization_member','core.member_profile','core.sector','core.member_sector','core.sector_questionnaire','core.profile_question','core.sector_questionnaire_question','core.member_questionnaire_response','core.member_question_answer','core.member_geography','core.profile_field_visibility','core.member_discovery_preference','core.member_verification','core.venture','core.venture_geography','core.venture_qualification',
-        'iam.member','iam.member_identity','iam.role','iam.permission','iam.role_permission','iam.member_role','iam.member_device','iam.auth_session',
+        'iam.member','iam.member_identity','iam.role','iam.permission','iam.role_permission','iam.member_role','iam.member_device','iam.auth_session','iam.admin_principal','iam.admin_community_access','iam.admin_event_access',
         'consent.consent_policy','consent.member_consent','consent.privacy_request','consent.privacy_request_task',
-        'event.venue','event.event','event.event_matching_policy','event.event_registration','event.live_mode_session','event.event_presence',
+        'event.venue','event.venue_image','event.venue_package','event.event','event.event_matching_policy','event.event_registration','event.live_mode_session','event.event_presence',
         'social.connection_request','social.connection','social.member_block','social.member_report','social.contact_record','social.contact_identifier','social.contact_link','social.invite_batch','social.invitation','social.meeting_confirmation','social.contact_link_event','social.sci_rollup','social.contact_suppression','social.sci_product_config','social.sci_member_state','social.sci_goal','social.sci_goal_milestone','social.sci_contact_projection','social.sci_summary_projection','social.sci_snapshot','social.sci_band_change','social.relationship_outcome','social.relationship_outcome_party','social.relationship_outcome_confirmation','social.sci_relationship_projection','social.sci_relationship_history','social.sci_reach_out_projection',
         'chat.conversation','chat.conversation_participant','chat.message','chat.message_receipt',
         'storage.file_asset','storage.file_asset_link',
@@ -6982,8 +7067,8 @@ BEGIN
 END;
 $$;
 
--- The generated full setup appends migrations 003 through 008 after this baseline
--- transaction. Existing databases run only the migrations needed from their version.
-COMMENT ON SCHEMA ops IS 'OLGA.SchemaVersion=2.4';
+-- The generated full setup creates the current schema directly. Existing databases run only
+-- the ordered migrations needed from their recorded version.
+COMMENT ON SCHEMA ops IS 'OLGA.SchemaVersion=3.1';
 RESET ROLE;
 COMMIT;
