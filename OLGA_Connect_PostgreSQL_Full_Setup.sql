@@ -1780,7 +1780,7 @@ SELECT ops.add_constraint_if_missing('storage', 'file_asset', 'ck_file_asset_pur
 SELECT ops.add_constraint_if_missing('storage', 'file_asset', 'ck_file_asset_classification', $constraint$CHECK (classification IN ('INTERNAL','CONFIDENTIAL','RESTRICTED','HIGHLY_RESTRICTED'))$constraint$);
 SELECT ops.add_constraint_if_missing('storage', 'file_asset', 'ck_file_asset_lifecycle', $constraint$CHECK (size_bytes >= 0 AND scan_status IN ('PENDING','CLEAN','REJECTED','ERROR') AND lifecycle_status IN ('UPLOADING','AVAILABLE','QUARANTINED','DELETED','EXPIRED') AND (lifecycle_status <> 'AVAILABLE' OR scan_status = 'CLEAN') AND (lifecycle_status NOT IN ('DELETED','EXPIRED') OR deleted_at IS NOT NULL))$constraint$);
 SELECT ops.add_constraint_if_missing('storage', 'file_asset_link', 'ck_file_asset_link_values', $constraint$CHECK (resource_type IN ('MESSAGE','MEMBER_VERIFICATION','PRIVACY_REQUEST','EVALUATION_RUN') AND relationship_type IN ('PRIMARY','EVIDENCE','RESULT','REPORT'))$constraint$);
-SELECT ops.add_constraint_if_missing('ops', 'sync_change', 'ck_sync_change_values', $constraint$CHECK (change_type IN ('UPSERT','DELETE') AND resource_type IN ('PROFILE','MATCH','REQUEST','CONVERSATION','MESSAGE','NOTIFICATION','EVENT','EVENT_REGISTRATION','CONSENT','LIVE_MODE','CONNECTION','PRIVACY_REQUEST') AND expires_at > occurred_at)$constraint$);
+SELECT ops.add_constraint_if_missing('ops', 'sync_change', 'ck_sync_change_values', $constraint$CHECK (change_type IN ('UPSERT','DELETE') AND (resource_type IN ('PROFILE','MATCH','REQUEST','CONVERSATION','MESSAGE','NOTIFICATION','EVENT','EVENT_REGISTRATION','CONSENT','LIVE_MODE','CONNECTION','PRIVACY_REQUEST') OR (resource_type = 'SCI_EVENT' AND member_scope_id IS NOT NULL)) AND expires_at > occurred_at)$constraint$);
 SELECT ops.add_constraint_if_missing('ops', 'idempotency_record', 'ck_idempotency_record_completion', $constraint$CHECK (expires_at > created_at AND (status_code IS NULL OR status_code BETWEEN 100 AND 599) AND ((status_code IS NULL) = (response_ref IS NULL)))$constraint$);
 SELECT ops.add_constraint_if_missing('ops', 'retention_policy', 'ck_retention_policy_values', $constraint$CHECK (policy_version > 0 AND retention_days >= 0 AND status IN ('DRAFT','ACTIVE','RETIRED') AND disposition_action IN ('DELETE','ANONYMIZE','ARCHIVE') AND (effective_to IS NULL OR effective_to > effective_from))$constraint$);
 SELECT ops.add_constraint_if_missing('ops', 'retention_execution', 'ck_retention_execution_values', $constraint$CHECK (scope_end > scope_start AND status IN ('RUNNING','SUCCEEDED','PARTIAL','FAILED') AND examined_count >= 0 AND disposed_count >= 0 AND skipped_hold_count >= 0 AND disposed_count + skipped_hold_count <= examined_count AND (status = 'RUNNING' OR completed_at IS NOT NULL))$constraint$);
@@ -6018,8 +6018,8 @@ BEGIN
         SELECT contact_set.venture_intent_set_pk AS contact_intent_set_pk,
                contact_set.structured_intent_json,
                contact_set.updated_at AS intent_updated_at,
-               (owner.want_embedding <=> contact_offer_embedding.embedding)::double precision AS forward_distance,
-               (owner.offer_embedding <=> contact_want_embedding.embedding)::double precision AS reverse_distance
+               (owner.want_embedding OPERATOR(public.<=>) contact_offer_embedding.embedding)::double precision AS forward_distance,
+               (owner.offer_embedding OPERATOR(public.<=>) contact_want_embedding.embedding)::double precision AS reverse_distance
         FROM social.sci_member_state contact_state
         JOIN nlp.venture_intent_set contact_set
           ON contact_set.venture_intent_set_pk = contact_state.primary_intent_set_pk
@@ -6051,7 +6051,7 @@ BEGIN
     ) real_contact ON link.contact_member_id IS NOT NULL
     LEFT JOIN LATERAL (
         SELECT embedding.structured_profile_json,
-               (owner.want_embedding <=> embedding.embedding)::double precision AS forward_distance
+               (owner.want_embedding OPERATOR(public.<=>) embedding.embedding)::double precision AS forward_distance
         FROM nlp.sci_estimated_contact_embedding embedding
         WHERE embedding.contact_link_pk = link.contact_link_pk
           AND embedding.model_version = owner.model_version

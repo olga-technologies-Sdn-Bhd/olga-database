@@ -1116,8 +1116,8 @@ BEGIN
         SELECT contact_set.venture_intent_set_pk AS contact_intent_set_pk,
                contact_set.structured_intent_json,
                contact_set.updated_at AS intent_updated_at,
-               (owner.want_embedding <=> contact_offer_embedding.embedding)::double precision AS forward_distance,
-               (owner.offer_embedding <=> contact_want_embedding.embedding)::double precision AS reverse_distance
+               (owner.want_embedding OPERATOR(public.<=>) contact_offer_embedding.embedding)::double precision AS forward_distance,
+               (owner.offer_embedding OPERATOR(public.<=>) contact_want_embedding.embedding)::double precision AS reverse_distance
         FROM social.sci_member_state contact_state
         JOIN nlp.venture_intent_set contact_set
           ON contact_set.venture_intent_set_pk = contact_state.primary_intent_set_pk
@@ -1149,7 +1149,7 @@ BEGIN
     ) real_contact ON link.contact_member_id IS NOT NULL
     LEFT JOIN LATERAL (
         SELECT embedding.structured_profile_json,
-               (owner.want_embedding <=> embedding.embedding)::double precision AS forward_distance
+               (owner.want_embedding OPERATOR(public.<=>) embedding.embedding)::double precision AS forward_distance
         FROM nlp.sci_estimated_contact_embedding embedding
         WHERE embedding.contact_link_pk = link.contact_link_pk
           AND embedding.model_version = owner.model_version
