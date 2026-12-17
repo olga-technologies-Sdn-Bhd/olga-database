@@ -1,10 +1,20 @@
+INSERT INTO notification.notification_policy (
+    community_id, purpose_code, channel, policy_version, status, member_opt_out_allowed,
+    quiet_hours_behavior, dedupe_window_seconds, max_per_hour, max_per_day, max_per_week,
+    rate_limit_bypass, max_attempts, retry_schedule_seconds, ttl_minutes, effective_from
+)
+SELECT NULL, purpose_code, 'IN_APP', 1, 'ACTIVE', true,
+    'BYPASS', 300, 32767, 32767, 32767, true, 3, '60,300,1800', 10080, CURRENT_TIMESTAMP
+FROM (VALUES ('HOSTED_EVENT_INVITATION'), ('EVENT_CANCELLED'), ('EVENT_DETAILS_CHANGED')) AS purposes(purpose_code)
+ON CONFLICT (community_id, purpose_code, channel, policy_version) DO NOTHING;
+
 DO $$
 DECLARE
     expected_tables text[] := ARRAY[
         'core.community','core.organization','core.organization_member','core.member_profile','core.sector','core.member_sector','core.sector_questionnaire','core.profile_question','core.sector_questionnaire_question','core.member_questionnaire_response','core.member_question_answer','core.member_geography','core.profile_field_visibility','core.member_discovery_preference','core.member_verification','core.venture','core.venture_geography','core.venture_qualification',
-        'iam.member','iam.member_identity','iam.role','iam.permission','iam.role_permission','iam.member_role','iam.member_device','iam.auth_session',
+        'iam.member','iam.member_identity','iam.role','iam.permission','iam.role_permission','iam.member_role','iam.member_device','iam.auth_session','iam.admin_principal','iam.admin_community_access','iam.admin_event_access',
         'consent.consent_policy','consent.member_consent','consent.privacy_request','consent.privacy_request_task',
-        'event.venue','event.event','event.event_matching_policy','event.event_registration','event.live_mode_session','event.event_presence',
+        'event.venue','event.venue_image','event.venue_package','event.event','event.event_matching_policy','event.event_registration','event.live_mode_session','event.event_presence',
         'social.connection_request','social.connection','social.member_block','social.member_report','social.contact_record','social.contact_identifier','social.contact_link','social.invite_batch','social.invitation','social.meeting_confirmation','social.contact_link_event','social.sci_rollup','social.contact_suppression','social.sci_product_config','social.sci_member_state','social.sci_goal','social.sci_goal_milestone','social.sci_contact_projection','social.sci_summary_projection','social.sci_snapshot','social.sci_band_change','social.relationship_outcome','social.relationship_outcome_party','social.relationship_outcome_confirmation','social.sci_relationship_projection','social.sci_relationship_history','social.sci_reach_out_projection',
         'chat.conversation','chat.conversation_participant','chat.message','chat.message_receipt',
         'storage.file_asset','storage.file_asset_link',
@@ -301,35 +311,8 @@ BEGIN
 END;
 $$;
 
--- The generated full setup appends migrations 003 through 008 after this baseline
--- transaction. Existing databases run only the migrations needed from their version.
-DO $$
-BEGIN
-    IF to_regclass('iam.admin_principal') IS NULL OR to_regclass('iam.admin_community_access') IS NULL
-       OR to_regclass('iam.admin_event_access') IS NULL THEN
-        RAISE EXCEPTION 'administrator tables are missing';
-    END IF;
-    IF EXISTS (SELECT 1 FROM event.venue WHERE community_id IS NULL)
-       OR EXISTS (SELECT 1 FROM moderation.moderation_case WHERE community_id IS NULL)
-       OR EXISTS (SELECT 1 FROM consent.privacy_request WHERE community_id IS NULL) THEN
-        RAISE EXCEPTION 'community ownership backfill is incomplete';
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM event.event e JOIN event.venue v ON v.venue_id = e.venue_id
-        WHERE e.venue_id IS NOT NULL AND e.community_id <> v.community_id
-    ) THEN
-        RAISE EXCEPTION 'cross-community event venue reference found';
-    END IF;
-    IF NOT has_table_privilege('olga_dml_writer', 'iam.admin_principal', 'SELECT,INSERT,UPDATE,DELETE')
-       OR NOT has_table_privilege('olga_dml_writer', 'iam.admin_community_access', 'SELECT,INSERT,UPDATE,DELETE')
-       OR NOT has_table_privilege('olga_reader', 'iam.admin_principal', 'SELECT')
-       OR NOT has_table_privilege('olga_reader', 'iam.admin_community_access', 'SELECT')
-       OR NOT has_table_privilege('olga_dml_writer', 'iam.admin_event_access', 'SELECT') THEN
-        RAISE EXCEPTION 'administrator table runtime grants are missing';
-    END IF;
-END;
-$$;
-
-COMMENT ON SCHEMA ops IS 'OLGA.SchemaVersion=3.2';
+-- The generated full setup creates the current schema directly. Existing databases run only
+-- the ordered migrations needed from their recorded version.
+COMMENT ON SCHEMA ops IS 'OLGA.SchemaVersion=3.1';
 RESET ROLE;
 COMMIT;

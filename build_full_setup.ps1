@@ -13,6 +13,7 @@ $sections = @(
     @{ Label = 'CONTROLLED FUNCTIONS'; File = '040_procedures.sql' },
     @{ Label = 'REFERENCE DATA'; File = '050_seed.sql' },
     @{ Label = 'INDUSTRY QUESTIONNAIRE REFERENCE DATA'; File = '055_industry_questionnaire_seed.sql' },
+    @{ Label = 'ADMIN BOOTSTRAP (OPT-IN)'; File = '057_admin_bootstrap.sql' },
     @{ Label = 'DATABASE ROLES AND GRANTS'; File = '060_security.sql' },
     @{ Label = 'SOCIAL CAPITAL INDEX'; File = '065_social_capital_index.sql' },
     @{ Label = 'SCI PRODUCT V2'; File = '066_sci_product_v2.sql' },
@@ -25,7 +26,7 @@ $parts.Add(@'
 OLGA Connect Release 1 - PostgreSQL full database setup
 Architecture baseline: Database Architecture and Table-Level Design v2.3 + auditability hardening v2.4
 Implementation baseline: MVP Architecture Implementation Guide v1.0
-Current schema: OLGA.SchemaVersion=3.2
+Current schema: OLGA.SchemaVersion=3.1
 Target: a new, empty PostgreSQL 17 database
 
 This transactional script never drops product tables. Provisional QA notification-policy

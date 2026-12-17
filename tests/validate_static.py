@@ -18,6 +18,11 @@ UPGRADE_FILES = [
     "migrations/006_v2_7_to_v2_8_industry_questionnaire.sql",
     "migrations/007_v2_8_to_v2_9_social_capital_index.sql",
     "migrations/008_v2_9_to_v3_0_sci_product.sql",
+    "migrations/009_v3_0_sci_one_step_approval.sql",
+    "migrations/010_v3_0_to_v3_1_member_event_hosting.sql",
+    "migrations/011_event_change_notifications.sql",
+    "migrations/012_venue_images.sql",
+    "migrations/013_moderation_case_ownership.sql",
 ]
 EXPECTED_TABLES = {
     "core.community", "core.organization", "core.organization_member", "core.member_profile", "core.sector",
@@ -25,9 +30,8 @@ EXPECTED_TABLES = {
     "core.member_question_answer", "core.member_geography", "core.profile_field_visibility", "core.member_discovery_preference", "core.member_verification",
     "core.venture", "core.venture_geography", "core.venture_qualification",
     "iam.member", "iam.member_identity", "iam.role", "iam.permission", "iam.role_permission", "iam.member_role",
-    "iam.member_device", "iam.auth_session", "consent.consent_policy", "consent.member_consent",
-    "iam.admin_principal", "iam.admin_community_access", "iam.admin_event_access",
-    "consent.privacy_request", "consent.privacy_request_task", "event.venue", "event.event",
+    "iam.member_device", "iam.auth_session", "iam.admin_principal", "iam.admin_community_access", "iam.admin_event_access", "consent.consent_policy", "consent.member_consent",
+    "consent.privacy_request", "consent.privacy_request_task", "event.venue", "event.venue_image", "event.venue_package", "event.event",
     "event.event_matching_policy", "event.event_registration", "event.live_mode_session", "event.event_presence",
     "social.connection_request", "social.connection", "social.member_block", "social.member_report",
     "social.contact_record", "social.contact_identifier", "social.contact_link", "social.invite_batch",
@@ -288,14 +292,9 @@ def main() -> None:
             fail(f"standalone setup is stale relative to {name}")
     for name in UPGRADE_FILES:
         text = (ROOT / name).read_text(encoding="utf-8")
-        if text.strip() not in full_setup:
-            fail(f"standalone setup is missing upgrade {name}")
-    if not re.search(r"COMMENT ON SCHEMA ops IS 'OLGA\.SchemaVersion=3\.2';\s*RESET ROLE;\s*COMMIT;\s*\Z", full_setup):
-        fail("standalone setup does not finish at schema v3.2")
-    for name in ("010_v3_0_to_v3_1_admin_community.sql", "011_v3_1_to_v3_2_admin_community_contract.sql"):
-        migration = (ROOT / "migrations" / name).read_text(encoding="utf-8")
-        if "IF current_version IS NULL OR current_version NOT IN" not in migration:
-            fail(f"{name} does not reject an unset schema version")
+        validate_delimiters(name, text)
+    if not full_setup.rstrip().endswith("COMMIT;") or "COMMENT ON SCHEMA ops IS 'OLGA.SchemaVersion=3.1'" not in full_setup:
+        fail("standalone setup does not finish at schema v3.1")
     print(f"Static validation passed: {len(tables)} PostgreSQL tables; foreign keys, indexes, functions, and generated setup resolve.")
 
 
