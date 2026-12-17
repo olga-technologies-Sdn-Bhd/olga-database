@@ -14,6 +14,8 @@ schemas inside one database.
 - `build_existing_database_upgrade.ps1`: builds the data-preserving v2.4-to-v3.0 bundle for a
   database that previously ran only the older full setup.
 - `OLGA_Connect_PostgreSQL_Full_Setup.sql`: generated, transactional setup for a new database.
+- `New-AdminPortalProvisioningSql.ps1`: interactive generator for a reviewed, transactional
+  community and administrator provisioning script. See `docs/admin-portal-provisioning.md`.
 - `migrations/003_v2_4_to_v2_5_profile_image.sql` through
   `migrations/010_v3_0_to_v3_1_member_event_hosting.sql`: ordered, rerunnable upgrades for databases
   created from an older schema baseline. The current generated full setup already creates v3.1.

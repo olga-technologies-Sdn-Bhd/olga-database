@@ -8,7 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_FILES = [
     "001_schemas_sequences.sql", "010_tables.sql", "015_audit_history.sql", "020_constraints_indexes.sql", "025_invariants.sql",
-    "030_views.sql", "040_procedures.sql", "050_seed.sql", "055_industry_questionnaire_seed.sql", "060_security.sql", "065_social_capital_index.sql", "066_sci_product_v2.sql", "090_verify.sql",
+    "030_views.sql", "040_procedures.sql", "050_seed.sql", "055_industry_questionnaire_seed.sql", "060_security.sql",
+    "065_social_capital_index.sql", "066_sci_product_v2.sql", "067_admin_community.sql", "090_verify.sql",
 ]
 UPGRADE_FILES = [
     "migrations/003_v2_4_to_v2_5_profile_image.sql",
@@ -96,7 +97,9 @@ def main() -> None:
     for name, text in texts.items():
         validate_delimiters(name, text)
     combined = "\n".join([*texts.values(), (ROOT / "070_bind_identities.template.sql").read_text(encoding="utf-8")])
-    table_source = texts["010_tables.sql"] + "\n" + texts["065_social_capital_index.sql"] + "\n" + texts["066_sci_product_v2.sql"]
+    table_source = "\n".join(texts[name] for name in (
+        "010_tables.sql", "065_social_capital_index.sql", "066_sci_product_v2.sql", "067_admin_community.sql",
+    ))
     tables = parse_tables(table_source)
     if set(tables) != EXPECTED_TABLES:
         fail(f"table inventory mismatch; missing={sorted(EXPECTED_TABLES-set(tables))}, extra={sorted(set(tables)-EXPECTED_TABLES)}")
