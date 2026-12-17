@@ -76,6 +76,9 @@ profile-image quarantine and derivative containers. The worker uses the existing
 After `012`, apply `migrations/013_moderation_case_ownership.sql` before deploying Core with the
 Safety & moderation assignment and escalation workflow.
 
+Apply `migrations/014_sci_projection_version.sql` before enabling the updated Core and NLP workers.
+The migration widens the venture intent text column and queues a fresh pass for unfinished legacy SCI projections.
+
 For an existing development database at v2.8, execute
 `migrations/007_v2_8_to_v2_9_social_capital_index.sql` as the migration identity. The migration is
 transactional and rerunnable at v2.9. It installs `SCI_GLOBAL_V1` as `DRAFT`; activate it only after

@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BASELINE_FILES = [
     "001_schemas_sequences.sql", "010_tables.sql", "015_audit_history.sql", "020_constraints_indexes.sql", "025_invariants.sql",
     "030_views.sql", "040_procedures.sql", "050_seed.sql", "055_industry_questionnaire_seed.sql", "060_security.sql",
-    "065_social_capital_index.sql", "066_sci_product_v2.sql", "067_admin_community.sql", "090_verify.sql",
+    "065_social_capital_index.sql", "066_sci_product_v2.sql", "067_admin_community.sql", "068_sci_projection_version.sql", "090_verify.sql",
 ]
 UPGRADE_FILES = [
     "migrations/003_v2_4_to_v2_5_profile_image.sql",
@@ -23,6 +23,7 @@ UPGRADE_FILES = [
     "migrations/011_event_change_notifications.sql",
     "migrations/012_venue_images.sql",
     "migrations/013_moderation_case_ownership.sql",
+    "migrations/014_sci_projection_version.sql",
 ]
 EXPECTED_TABLES = {
     "core.community", "core.organization", "core.organization_member", "core.member_profile", "core.sector",
