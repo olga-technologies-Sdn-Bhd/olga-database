@@ -86,6 +86,8 @@ policies for new databases. Verify that all seven policies are ACTIVE and effect
 that the existing MATCH PUSH policy is active before enabling Go Live notifications. The baseline
 MATCH policy is seeded only when the existing MVP notification-policy opt-in is enabled.
 
+Apply `migrations/016_venue_details.sql` after `015` and before deploying the updated Core API or worker. It adds venue profile fields to the live and history tables while retaining existing venue data. The full setup includes the same migration DDL body within its existing transaction.
+
 For an existing development database at v2.8, execute
 `migrations/007_v2_8_to_v2_9_social_capital_index.sql` as the migration identity. The migration is
 transactional and rerunnable at v2.9. It installs `SCI_GLOBAL_V1` as `DRAFT`; activate it only after

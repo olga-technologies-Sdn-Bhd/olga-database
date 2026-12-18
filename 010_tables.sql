@@ -388,6 +388,20 @@ CREATE TABLE IF NOT EXISTS event.venue (
         country_code char(2) NOT NULL, -- ISO country.
         region varchar(120) NULL, -- Region/state.
         city varchar(120) NULL, -- City.
+        venue_type varchar(80) NULL,
+        cuisines text[] NOT NULL DEFAULT '{}',
+        description varchar(500) NULL,
+        venue_group varchar(120) NULL,
+        locality varchar(120) NULL,
+        address varchar(300) NULL,
+        latitude double precision NULL,
+        longitude double precision NULL,
+        contact_phone varchar(32) NULL,
+        CONSTRAINT ck_venue_coordinates CHECK (
+            (latitude IS NULL AND longitude IS NULL) OR
+            (latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180)
+        ),
+        CONSTRAINT ck_venue_cuisines_count CHECK (cardinality(cuisines) <= 8),
         coarse_geo_cell varchar(32) NULL, -- venue-level geohash/H3 cell; not member location.
         timezone_id varchar(64) NOT NULL, -- IANA/Windows mapping controlled by service.
         status varchar(16) NOT NULL CONSTRAINT df_venue_status DEFAULT ('ACTIVE'), -- ACTIVE or RETIRED.

@@ -475,6 +475,20 @@ CREATE TABLE IF NOT EXISTS event.venue (
         country_code char(2) NOT NULL, -- ISO country.
         region varchar(120) NULL, -- Region/state.
         city varchar(120) NULL, -- City.
+        venue_type varchar(80) NULL,
+        cuisines text[] NOT NULL DEFAULT '{}',
+        description varchar(500) NULL,
+        venue_group varchar(120) NULL,
+        locality varchar(120) NULL,
+        address varchar(300) NULL,
+        latitude double precision NULL,
+        longitude double precision NULL,
+        contact_phone varchar(32) NULL,
+        CONSTRAINT ck_venue_coordinates CHECK (
+            (latitude IS NULL AND longitude IS NULL) OR
+            (latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180)
+        ),
+        CONSTRAINT ck_venue_cuisines_count CHECK (cardinality(cuisines) <= 8),
         coarse_geo_cell varchar(32) NULL, -- venue-level geohash/H3 cell; not member location.
         timezone_id varchar(64) NOT NULL, -- IANA/Windows mapping controlled by service.
         status varchar(16) NOT NULL CONSTRAINT df_venue_status DEFAULT ('ACTIVE'), -- ACTIVE or RETIRED.
@@ -7088,6 +7102,49 @@ FROM (VALUES
     ('HOSTED_EVENT_INVITATION', 'DEFER', 10080)
 ) AS seed(purpose_code, quiet_hours_behavior, ttl_minutes)
 ON CONFLICT (community_id, purpose_code, channel, policy_version) DO NOTHING;
+
+-- ======================== VENUE DETAILS ========================
+ALTER TABLE event.venue
+    ADD COLUMN IF NOT EXISTS venue_type varchar(80),
+    ADD COLUMN IF NOT EXISTS cuisines text[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS description varchar(500),
+    ADD COLUMN IF NOT EXISTS venue_group varchar(120),
+    ADD COLUMN IF NOT EXISTS locality varchar(120),
+    ADD COLUMN IF NOT EXISTS address varchar(300),
+    ADD COLUMN IF NOT EXISTS latitude double precision,
+    ADD COLUMN IF NOT EXISTS longitude double precision,
+    ADD COLUMN IF NOT EXISTS contact_phone varchar(32);
+
+-- The existing versioning trigger archives the complete venue row by column order.
+-- Legacy community migrations may have added community_id only to the live table.
+ALTER TABLE history.event_venue
+    ADD COLUMN IF NOT EXISTS community_id varchar(64),
+    ADD COLUMN IF NOT EXISTS venue_type varchar(80),
+    ADD COLUMN IF NOT EXISTS cuisines text[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS description varchar(500),
+    ADD COLUMN IF NOT EXISTS venue_group varchar(120),
+    ADD COLUMN IF NOT EXISTS locality varchar(120),
+    ADD COLUMN IF NOT EXISTS address varchar(300),
+    ADD COLUMN IF NOT EXISTS latitude double precision,
+    ADD COLUMN IF NOT EXISTS longitude double precision,
+    ADD COLUMN IF NOT EXISTS contact_phone varchar(32);
+
+CREATE OR REPLACE VIEW history.event_venue_all AS
+    SELECT * FROM event.venue
+    UNION ALL
+    SELECT * FROM history.event_venue;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'event.venue'::regclass AND conname = 'ck_venue_coordinates') THEN
+        ALTER TABLE event.venue ADD CONSTRAINT ck_venue_coordinates CHECK (
+            (latitude IS NULL AND longitude IS NULL) OR
+            (latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'event.venue'::regclass AND conname = 'ck_venue_cuisines_count') THEN
+        ALTER TABLE event.venue ADD CONSTRAINT ck_venue_cuisines_count CHECK (cardinality(cuisines) <= 8);
+    END IF;
+END $$;
 
 -- ======================== VERIFICATION ========================
 INSERT INTO notification.notification_policy (
