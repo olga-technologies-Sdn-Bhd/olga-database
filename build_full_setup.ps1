@@ -19,6 +19,7 @@ $sections = @(
     @{ Label = 'SCI PRODUCT V2'; File = '066_sci_product_v2.sql' },
     @{ Label = 'COMMUNITY-SCOPED ADMINISTRATION'; File = '067_admin_community.sql' },
     @{ Label = 'SCI PROJECTION VERSION'; File = '068_sci_projection_version.sql' },
+    @{ Label = 'PUSH NOTIFICATION POLICIES'; File = '069_push_notification_policies.sql' },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()

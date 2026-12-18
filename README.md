@@ -79,6 +79,13 @@ Safety & moderation assignment and escalation workflow.
 Apply `migrations/014_sci_projection_version.sql` before enabling the updated Core and NLP workers.
 The migration widens the venture intent text column and queues a fresh pass for unfinished legacy SCI projections.
 
+Apply `migrations/015_push_notification_policies.sql` after `014` to enable the seven PUSH policies
+for event reminders, starts, cancellations, details changes, hosted invitations, meeting time and
+meeting confirmations. The migration is rerunnable and the current full setup includes these same
+policies for new databases. Verify that all seven policies are ACTIVE and effective, and confirm
+that the existing MATCH PUSH policy is active before enabling Go Live notifications. The baseline
+MATCH policy is seeded only when the existing MVP notification-policy opt-in is enabled.
+
 For an existing development database at v2.8, execute
 `migrations/007_v2_8_to_v2_9_social_capital_index.sql` as the migration identity. The migration is
 transactional and rerunnable at v2.9. It installs `SCI_GLOBAL_V1` as `DRAFT`; activate it only after

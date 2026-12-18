@@ -3517,7 +3517,6 @@ WHERE sq.status = 'ACTIVE'
 ON CONFLICT (sector_questionnaire_id, definition_version, profile_question_id) DO NOTHING;
 
 -- ======================== ADMIN BOOTSTRAP (OPT-IN) ========================
-
 -- Explicit opt-in for the verified OLGA operator. Set this in the same database session
 -- before Full Setup: SET olga.bootstrap_sreedharan_admin = 'on';
 -- Run scripts/assign-admin-provisioner.ps1 from the admin portal separately for the Entra app role.
@@ -6754,7 +6753,6 @@ END;
 $sci_v2_verify$;
 
 -- ======================== COMMUNITY-SCOPED ADMINISTRATION ========================
-
 -- Community-scoped administrator support for fresh installs.
 -- Existing installs must run migrations 010 and 011 around the Core writer deploy.
 
@@ -6924,8 +6922,6 @@ CREATE TRIGGER set_row_version BEFORE UPDATE ON iam.admin_event_access
 FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
 GRANT SELECT ON iam.admin_event_access TO olga_dml_writer;
 
-
-
 -- ======================== SCI PROJECTION VERSION ========================
 -- A venture intent set stores both 4,000-character components and their labels.
 ALTER TABLE nlp.venture_intent_set ALTER COLUMN raw_text TYPE text;
@@ -7069,6 +7065,29 @@ $function$;
 
 REVOKE ALL ON FUNCTION nlp.activate_ready_venture_intent(varchar) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION nlp.activate_ready_venture_intent(varchar) TO olga_nlp_worker, olga_dml_writer;
+
+-- ======================== PUSH NOTIFICATION POLICIES ========================
+-- Seed product PUSH notification policies (version 1).
+INSERT INTO notification.notification_policy (
+    community_id, purpose_code, channel, policy_version, status, member_opt_out_allowed,
+    quiet_hours_behavior, dedupe_window_seconds, max_per_hour, max_per_day, max_per_week,
+    rate_limit_bypass, max_attempts, retry_schedule_seconds, ttl_minutes, effective_from
+)
+SELECT NULL, seed.purpose_code, 'PUSH', 1, 'ACTIVE', true,
+    seed.quiet_hours_behavior, 300, 32767, 32767, 32767,
+    true, 3, '60,300,1800', seed.ttl_minutes, CURRENT_TIMESTAMP
+FROM (VALUES
+    -- Time-critical: ignore quiet hours, and drop the push once it is no longer true.
+    ('EVENT_REMINDER',          'BYPASS',   30),
+    ('EVENT_STARTED',           'BYPASS',   60),
+    ('EVENT_CANCELLED',         'BYPASS', 1440),
+    ('EVENT_DETAILS_CHANGED',   'BYPASS', 1440),
+    ('MEETING_TIME',            'BYPASS',   20),
+    -- Not urgent: wait for quiet hours to end.
+    ('MEETING_CONFIRM',         'DEFER',   720),
+    ('HOSTED_EVENT_INVITATION', 'DEFER', 10080)
+) AS seed(purpose_code, quiet_hours_behavior, ttl_minutes)
+ON CONFLICT (community_id, purpose_code, channel, policy_version) DO NOTHING;
 
 -- ======================== VERIFICATION ========================
 INSERT INTO notification.notification_policy (
