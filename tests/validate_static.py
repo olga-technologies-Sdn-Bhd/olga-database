@@ -24,6 +24,7 @@ UPGRADE_FILES = [
     "migrations/012_venue_images.sql",
     "migrations/013_moderation_case_ownership.sql",
     "migrations/014_sci_projection_version.sql",
+    "migrations/016_venue_details.sql",
 ]
 EXPECTED_TABLES = {
     "core.community", "core.organization", "core.organization_member", "core.member_profile", "core.sector",
@@ -294,6 +295,10 @@ def main() -> None:
     for name in UPGRADE_FILES:
         text = (ROOT / name).read_text(encoding="utf-8")
         validate_delimiters(name, text)
+    venue_migration = (ROOT / "migrations/016_venue_details.sql").read_text(encoding="utf-8")
+    venue_body = re.search(r"(?ms)^-- BEGIN FULL SETUP BODY\n(.*?)^-- END FULL SETUP BODY$", venue_migration)
+    if not venue_body or venue_body.group(1).strip() not in full_setup:
+        fail("standalone setup is stale relative to the venue details migration")
     if not full_setup.rstrip().endswith("COMMIT;") or "COMMENT ON SCHEMA ops IS 'OLGA.SchemaVersion=3.1'" not in full_setup:
         fail("standalone setup does not finish at schema v3.1")
     print(f"Static validation passed: {len(tables)} PostgreSQL tables; foreign keys, indexes, functions, and generated setup resolve.")

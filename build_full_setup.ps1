@@ -19,6 +19,11 @@ $sections = @(
     @{ Label = 'SCI PRODUCT V2'; File = '066_sci_product_v2.sql' },
     @{ Label = 'COMMUNITY-SCOPED ADMINISTRATION'; File = '067_admin_community.sql' },
     @{ Label = 'SCI PROJECTION VERSION'; File = '068_sci_projection_version.sql' },
+    @{ Label = 'PUSH NOTIFICATION POLICIES'; File = '069_push_notification_policies.sql' },
+    @{ Label = 'VENUE DETAILS'; File = 'migrations/016_venue_details.sql'; BodyOnly = $true },
+    @{ Label = 'MEETING INTERACTIONS'; File = 'migrations/017_meeting_interactions.sql'; BodyOnly = $true },
+    @{ Label = 'REPEAT COMMITS'; File = 'migrations/018_repeat_commits.sql'; BodyOnly = $true },
+    @{ Label = 'SCI WAITLIST NOTIFICATIONS'; File = 'migrations/019_waitlist_notifications.sql'; BodyOnly = $true },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()
@@ -37,6 +42,11 @@ seeding remains fail-closed until product and security approve it.
 foreach ($section in $sections) {
     $parts.Add("`r`n-- ======================== $($section.Label) ========================`r`n")
     $text = [System.IO.File]::ReadAllText((Join-Path $root $section.File))
+    if ($section['BodyOnly']) {
+        $body = [regex]::Match($text, '(?ms)^-- BEGIN FULL SETUP BODY\r?\n(?<sql>.*?)^-- END FULL SETUP BODY\r?$')
+        if (!$body.Success) { throw "Missing full setup body in $($section.File)" }
+        $text = $body.Groups['sql'].Value
+    }
     $parts.Add($text.TrimEnd() + "`r`n")
 }
 [System.IO.File]::WriteAllText($output, ($parts -join ''), [System.Text.UTF8Encoding]::new($false))

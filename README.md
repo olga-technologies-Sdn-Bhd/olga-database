@@ -79,6 +79,21 @@ Safety & moderation assignment and escalation workflow.
 Apply `migrations/014_sci_projection_version.sql` before enabling the updated Core and NLP workers.
 The migration widens the venture intent text column and queues a fresh pass for unfinished legacy SCI projections.
 
+Apply `migrations/015_push_notification_policies.sql` after `014` to enable the seven PUSH policies
+for event reminders, starts, cancellations, details changes, hosted invitations, meeting time and
+meeting confirmations. The migration is rerunnable and the current full setup includes these same
+policies for new databases. Verify that all seven policies are ACTIVE and effective, and confirm
+that the existing MATCH PUSH policy is active before enabling Go Live notifications. The baseline
+MATCH policy is seeded only when the existing MVP notification-policy opt-in is enabled.
+
+Apply `migrations/016_venue_details.sql` after `015` and before deploying the updated Core API or worker. It adds venue profile fields to the live and history tables while retaining existing venue data. The full setup includes the same migration DDL body within its existing transaction.
+
+Apply `migrations/017_meeting_interactions.sql` after `016` and then `migrations/018_repeat_commits.sql` before deploying meeting confirmations and repeat Commits.
+
+For development after migration 016, execute `deploy/development/OLGA_SCI_Meetings_And_Waitlist.sql` once instead of running 017, 018 and 019 separately. The full setup includes all three migration bodies.
+
+If DEV is already at migration 018, `deploy/development/OLGA_SCI_Waitlist_Notifications.sql` remains available for applying only migration 019.
+
 For an existing development database at v2.8, execute
 `migrations/007_v2_8_to_v2_9_social_capital_index.sql` as the migration identity. The migration is
 transactional and rerunnable at v2.9. It installs `SCI_GLOBAL_V1` as `DRAFT`; activate it only after
