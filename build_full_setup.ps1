@@ -21,6 +21,9 @@ $sections = @(
     @{ Label = 'SCI PROJECTION VERSION'; File = '068_sci_projection_version.sql' },
     @{ Label = 'PUSH NOTIFICATION POLICIES'; File = '069_push_notification_policies.sql' },
     @{ Label = 'VENUE DETAILS'; File = 'migrations/016_venue_details.sql'; BodyOnly = $true },
+    @{ Label = 'MEETING INTERACTIONS'; File = 'migrations/017_meeting_interactions.sql'; BodyOnly = $true },
+    @{ Label = 'REPEAT COMMITS'; File = 'migrations/018_repeat_commits.sql'; BodyOnly = $true },
+    @{ Label = 'SCI WAITLIST NOTIFICATIONS'; File = 'migrations/019_waitlist_notifications.sql'; BodyOnly = $true },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()
