@@ -25,6 +25,7 @@ $sections = @(
     @{ Label = 'REPEAT COMMITS'; File = 'migrations/018_repeat_commits.sql'; BodyOnly = $true },
     @{ Label = 'SCI WAITLIST NOTIFICATIONS'; File = 'migrations/019_waitlist_notifications.sql'; BodyOnly = $true },
     @{ Label = 'MEMBER UNDERSTANDING'; File = 'migrations/020_member_understanding.sql'; BodyOnly = $true },
+    @{ Label = 'VENUE AVAILABILITY'; File = 'migrations/021_venue_availability.sql'; BodyOnly = $true },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()
