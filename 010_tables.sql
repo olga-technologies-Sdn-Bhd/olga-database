@@ -183,6 +183,8 @@ CREATE TABLE IF NOT EXISTS core.member_profile (
         display_name varchar(150) NOT NULL, -- member-facing name.
         headline varchar(240) NULL, -- Short professional headline.
         professional_summary varchar(2000) NULL, -- member-authored summary.
+        professional_details jsonb NULL, -- Member-confirmed structured work details.
+        offerings jsonb NULL, -- Member-confirmed offering portfolio.
         role_category varchar(64) NULL, -- Controlled role/function code.
         profile_status varchar(24) NOT NULL CONSTRAINT df_member_profile_profile_status DEFAULT ('DRAFT'), -- DRAFT, PENDING_REVIEW, ACTIVE, HIDDEN.
         visibility varchar(20) NOT NULL CONSTRAINT df_member_profile_visibility DEFAULT ('MEMBERS'), -- PRIVATE, MEMBERS or CONTEXT_ONLY.
@@ -780,6 +782,8 @@ CREATE TABLE IF NOT EXISTS nlp.nlp_intent (
         member_id varchar(64) NOT NULL, -- Authoritative FK iam.member.
         context_id varchar(64) NOT NULL, -- event ID or GENERAL context.
         intent_type varchar(16) NOT NULL, -- WANT or OFFER.
+        offering_id varchar(64) NULL, -- Optional confirmed offering in the member profile.
+        buyer_industries varchar(250) NULL, -- Confirmed customer industries/segments.
         original_text varchar(4000) NOT NULL, -- member-authored display text.
         normalized_text varchar(4000) NOT NULL, -- PII-minimized normalization.
         normalized_hash char(64) NOT NULL, -- Content hash for idempotent embedding.

@@ -55,7 +55,7 @@ BEGIN
           AND NOT eligibility.is_deleted
         LIMIT 1
     ), requester_embedding AS MATERIALIZED (
-        SELECT i.intent_id, e.embedding
+        SELECT i.intent_id, e.embedding, e.model_version
         FROM nlp.nlp_intent i
         CROSS JOIN requester_scope
         JOIN nlp.nlp_embedding e
@@ -130,6 +130,14 @@ BEGIN
          AND mv.preprocessing_version = i.preprocessing_version
         CROSS JOIN requester_embedding requester
         WHERE i.intent_type = 'OFFER' AND i.status = 'MATCH_READY' AND i.expires_at > CURRENT_TIMESTAMP
+          AND e.model_version = requester.model_version
+          AND EXISTS (SELECT 1 FROM nlp.vw_profile_offer_eligibility allowed WHERE allowed.intent_id = i.intent_id)
+          AND (i.offering_id IS NULL OR i.context_id <> 'GENERAL' OR EXISTS (
+              SELECT 1 FROM nlp.nlp_intent active_want
+              WHERE active_want.member_id = i.member_id AND active_want.context_id = i.context_id
+                AND active_want.intent_type = 'WANT' AND active_want.expires_at > CURRENT_TIMESTAMP
+                AND active_want.status IN ('MATCH_READY','PROCESSING')
+          ))
           AND NOT EXISTS (
               SELECT 1
               FROM nlp.match_suppression s
