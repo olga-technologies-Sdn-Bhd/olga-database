@@ -7711,6 +7711,33 @@ CREATE INDEX IF NOT EXISTS ix_event_venue_schedule
     ON event.event (venue_id, starts_at, ends_at)
     WHERE status IN ('PUBLISHED', 'ACTIVE');
 
+-- ======================== CHAT PUSH DELIVERY ========================
+
+
+CREATE TABLE IF NOT EXISTS notification.chat_push_delivery (
+    chat_push_delivery_pk bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    message_id varchar(64) NOT NULL,
+    recipient_member_id varchar(64) NOT NULL,
+    device_id varchar(64) NOT NULL,
+    claimed_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_by varchar(64) NOT NULL,
+    updated_by varchar(64) NOT NULL,
+    row_version bigint NOT NULL DEFAULT 1,
+    CONSTRAINT uq_chat_push_delivery UNIQUE (message_id, recipient_member_id, device_id)
+);
+
+CREATE OR REPLACE TRIGGER set_row_version
+BEFORE UPDATE ON notification.chat_push_delivery
+FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+
+CREATE OR REPLACE TRIGGER set_audit_actor
+BEFORE INSERT OR UPDATE ON notification.chat_push_delivery
+FOR EACH ROW EXECUTE FUNCTION ops.set_audit_actor();
+
+GRANT INSERT ON notification.chat_push_delivery TO olga_dml_writer;
+GRANT USAGE ON SEQUENCE notification.chat_push_delivery_chat_push_delivery_pk_seq TO olga_dml_writer;
+
 -- ======================== VERIFICATION ========================
 INSERT INTO notification.notification_policy (
     community_id, purpose_code, channel, policy_version, status, member_opt_out_allowed,
@@ -7732,7 +7759,7 @@ DECLARE
         'social.connection_request','social.connection','social.member_block','social.member_report','social.contact_record','social.contact_identifier','social.contact_link','social.invite_batch','social.invitation','social.meeting_confirmation','social.contact_link_event','social.sci_rollup','social.contact_suppression','social.sci_product_config','social.sci_member_state','social.sci_goal','social.sci_goal_milestone','social.sci_contact_projection','social.sci_summary_projection','social.sci_snapshot','social.sci_band_change','social.relationship_outcome','social.relationship_outcome_party','social.relationship_outcome_confirmation','social.sci_relationship_projection','social.sci_relationship_history','social.sci_reach_out_projection',
         'chat.conversation','chat.conversation_participant','chat.message','chat.message_receipt',
         'storage.file_asset','storage.file_asset_link',
-        'notification.notification_policy','notification.notification_preference','notification.push_token','notification.notification','notification.notification_delivery_attempt',
+        'notification.notification_policy','notification.notification_preference','notification.push_token','notification.notification','notification.notification_delivery_attempt','notification.chat_push_delivery',
         'nlp.nlp_intent','nlp.nlp_embedding','nlp.nlp_model_version','nlp.nlp_ranking_config','nlp.nlp_processing_job','nlp.match_request','nlp.nlp_match_result','nlp.nlp_feedback','nlp.match_suppression','nlp.evaluation_dataset','nlp.evaluation_pair','nlp.evaluation_run','nlp.venture_intent_set','nlp.sci_scoring_config','nlp.sci_calibration','nlp.sci_scoring_job','nlp.sci_link_score','nlp.sci_estimated_contact_embedding','nlp.sci_link_score_history',
         'moderation.moderation_case','moderation.moderation_action','moderation.content_rule','moderation.content_scan',
         'ops.outbox_event','ops.idempotency_record','ops.background_job','ops.sync_change','ops.retention_policy','ops.retention_execution','ops.audit_event','ops.sci_change_approval',

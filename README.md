@@ -199,3 +199,12 @@ fixture rows and is safe to rerun.
   publishes, schedule bounded retries, and mark permanently failed or exhausted events explicitly.
 - The owned system-period trigger writes selected reference/configuration history without granting
   application roles direct access to history tables.
+
+## Chat push deduplication
+
+Apply `migrations/022_chat_push_delivery.sql` as the migration identity before deploying
+the Core chat push worker. The full setup includes the same table and grants.
+Claims are durable per message, recipient and device. Keep them while their messages
+or outbox events can be replayed. Claims are recorded before provider submission:
+an interrupted or uncertain send may miss a push rather than send a duplicate.
+The message remains available through chat REST/sync.

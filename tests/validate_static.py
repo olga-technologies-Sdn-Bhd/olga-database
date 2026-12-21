@@ -25,6 +25,7 @@ UPGRADE_FILES = [
     "migrations/013_moderation_case_ownership.sql",
     "migrations/014_sci_projection_version.sql",
     "migrations/016_venue_details.sql",
+    "migrations/022_chat_push_delivery.sql",
 ]
 EXPECTED_TABLES = {
     "core.community", "core.organization", "core.organization_member", "core.member_profile", "core.sector",
@@ -45,7 +46,7 @@ EXPECTED_TABLES = {
     "chat.conversation", "chat.conversation_participant", "chat.message", "chat.message_receipt",
     "storage.file_asset", "storage.file_asset_link", "notification.notification_policy",
     "notification.notification_preference", "notification.push_token", "notification.notification",
-    "notification.notification_delivery_attempt", "nlp.nlp_intent", "nlp.nlp_embedding", "nlp.nlp_model_version",
+    "notification.notification_delivery_attempt", "notification.chat_push_delivery", "nlp.nlp_intent", "nlp.nlp_embedding", "nlp.nlp_model_version",
     "nlp.nlp_ranking_config", "nlp.nlp_processing_job", "nlp.match_request", "nlp.nlp_match_result",
     "nlp.nlp_feedback", "nlp.match_suppression", "nlp.evaluation_dataset", "nlp.evaluation_pair",
     "nlp.evaluation_run", "nlp.venture_intent_set", "nlp.sci_scoring_config", "nlp.sci_calibration",
@@ -98,10 +99,11 @@ def main() -> None:
     texts = {name: (ROOT / name).read_text(encoding="utf-8") for name in BASELINE_FILES}
     for name, text in texts.items():
         validate_delimiters(name, text)
-    combined = "\n".join([*texts.values(), (ROOT / "070_bind_identities.template.sql").read_text(encoding="utf-8")])
+    push_delivery = (ROOT / "migrations/022_chat_push_delivery.sql").read_text(encoding="utf-8")
+    combined = "\n".join([*texts.values(), push_delivery, (ROOT / "070_bind_identities.template.sql").read_text(encoding="utf-8")])
     table_source = "\n".join(texts[name] for name in (
         "010_tables.sql", "065_social_capital_index.sql", "066_sci_product_v2.sql", "067_admin_community.sql",
-    ))
+    )) + "\n" + push_delivery
     tables = parse_tables(table_source)
     if set(tables) != EXPECTED_TABLES:
         fail(f"table inventory mismatch; missing={sorted(EXPECTED_TABLES-set(tables))}, extra={sorted(set(tables)-EXPECTED_TABLES)}")
@@ -299,6 +301,9 @@ def main() -> None:
     venue_body = re.search(r"(?ms)^-- BEGIN FULL SETUP BODY\n(.*?)^-- END FULL SETUP BODY$", venue_migration)
     if not venue_body or venue_body.group(1).strip() not in full_setup:
         fail("standalone setup is stale relative to the venue details migration")
+    push_body = re.search(r"(?ms)^-- BEGIN FULL SETUP BODY\n(.*?)^-- END FULL SETUP BODY$", push_delivery)
+    if not push_body or push_body.group(1).strip() not in full_setup:
+        fail("standalone setup is stale relative to the chat push delivery migration")
     if not full_setup.rstrip().endswith("COMMIT;") or "COMMENT ON SCHEMA ops IS 'OLGA.SchemaVersion=3.1'" not in full_setup:
         fail("standalone setup does not finish at schema v3.1")
     print(f"Static validation passed: {len(tables)} PostgreSQL tables; foreign keys, indexes, functions, and generated setup resolve.")
