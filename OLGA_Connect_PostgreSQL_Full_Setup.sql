@@ -7711,6 +7711,178 @@ CREATE INDEX IF NOT EXISTS ix_event_venue_schedule
     ON event.event (venue_id, starts_at, ends_at)
     WHERE status IN ('PUBLISHED', 'ACTIVE');
 
+-- ======================== CHAT PUSH DELIVERY ========================
+
+
+CREATE TABLE IF NOT EXISTS notification.chat_push_delivery (
+    chat_push_delivery_pk bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    message_id varchar(64) NOT NULL,
+    recipient_member_id varchar(64) NOT NULL,
+    device_id varchar(64) NOT NULL,
+    claimed_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_by varchar(64) NOT NULL,
+    updated_by varchar(64) NOT NULL,
+    row_version bigint NOT NULL DEFAULT 1,
+    CONSTRAINT uq_chat_push_delivery UNIQUE (message_id, recipient_member_id, device_id)
+);
+
+CREATE OR REPLACE TRIGGER set_row_version
+BEFORE UPDATE ON notification.chat_push_delivery
+FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+
+CREATE OR REPLACE TRIGGER set_audit_actor
+BEFORE INSERT OR UPDATE ON notification.chat_push_delivery
+FOR EACH ROW EXECUTE FUNCTION ops.set_audit_actor();
+
+GRANT INSERT ON notification.chat_push_delivery TO olga_dml_writer;
+GRANT USAGE ON SEQUENCE notification.chat_push_delivery_chat_push_delivery_pk_seq TO olga_dml_writer;
+
+-- ======================== RESUMABLE PRIVACY DELETION ========================
+
+ALTER TABLE consent.privacy_request
+    ADD COLUMN IF NOT EXISTS deletion_prepared_at timestamptz,
+    ADD COLUMN IF NOT EXISTS attention_required_at timestamptz;
+ALTER TABLE consent.privacy_request_task ADD COLUMN IF NOT EXISTS next_attempt_at timestamptz;
+
+-- These bounded identifier manifests survive deletion of the source rows between domain commits.
+CREATE TABLE IF NOT EXISTS consent.privacy_deletion_resource (
+    privacy_deletion_resource_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    privacy_request_id varchar(64) NOT NULL REFERENCES consent.privacy_request (privacy_request_id),
+    resource_id varchar(64) NOT NULL,
+    row_version bigint NOT NULL DEFAULT 1,
+    UNIQUE (privacy_request_id, resource_id)
+);
+CREATE TABLE IF NOT EXISTS consent.privacy_deletion_asset (
+    privacy_deletion_asset_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    privacy_request_id varchar(64) NOT NULL REFERENCES consent.privacy_request (privacy_request_id),
+    file_asset_id varchar(64) NOT NULL,
+    container_name varchar(128) NOT NULL,
+    blob_path varchar(1024) NOT NULL,
+    row_version bigint NOT NULL DEFAULT 1,
+    UNIQUE (privacy_request_id, file_asset_id)
+);
+
+-- No new hash derivation is invented. Analytics owners register every actual pseudonym/key version.
+CREATE TABLE IF NOT EXISTS analytics.member_privacy_state (
+    member_privacy_state_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    member_id varchar(64) NOT NULL UNIQUE REFERENCES iam.member (member_id),
+    legacy_verified_at timestamptz,
+    erasure_completed_at timestamptz,
+    row_version bigint NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS analytics.member_pseudonym (
+    member_pseudonym_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    member_id varchar(64) NOT NULL REFERENCES iam.member (member_id),
+    community_id varchar(64) NOT NULL REFERENCES core.community (community_id),
+    member_pseudonym char(64) NOT NULL,
+    source_code varchar(64) NOT NULL,
+    row_version bigint NOT NULL DEFAULT 1,
+    UNIQUE (community_id, member_pseudonym)
+);
+CREATE INDEX IF NOT EXISTS ix_member_pseudonym_member ON analytics.member_pseudonym (member_id);
+CREATE INDEX IF NOT EXISTS ix_product_event_member_pseudonym ON analytics.product_event (community_id, member_pseudonym);
+CREATE INDEX IF NOT EXISTS ix_privacy_request_attention ON consent.privacy_request (community_id, due_at, privacy_request_id)
+    WHERE attention_required_at IS NOT NULL AND status = 'PROCESSING';
+
+-- Existing members need a one-time verified mapping/absence check if legacy attributed events exist.
+-- This is stored per member: another member's analytics never blocks a verified member's deletion.
+INSERT INTO analytics.member_privacy_state (member_id, legacy_verified_at)
+SELECT m.member_id, CASE WHEN NOT EXISTS (SELECT 1 FROM analytics.product_event WHERE member_pseudonym IS NOT NULL)
+    THEN CURRENT_TIMESTAMP ELSE NULL END
+FROM iam.member m ON CONFLICT (member_id) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION analytics.initialize_member_privacy_state() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, analytics AS $$
+BEGIN
+    INSERT INTO analytics.member_privacy_state (member_id, legacy_verified_at)
+    VALUES (NEW.member_id, CURRENT_TIMESTAMP) ON CONFLICT (member_id) DO NOTHING;
+    RETURN NEW;
+END; $$;
+CREATE OR REPLACE TRIGGER initialize_member_privacy_state AFTER INSERT ON iam.member
+FOR EACH ROW EXECUTE FUNCTION analytics.initialize_member_privacy_state();
+
+CREATE OR REPLACE FUNCTION analytics.protect_member_pseudonym() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND (NEW.member_id, NEW.community_id, NEW.member_pseudonym)
+        IS DISTINCT FROM (OLD.member_id, OLD.community_id, OLD.member_pseudonym) THEN
+        RAISE EXCEPTION 'Analytics attribution is immutable.' USING ERRCODE = '23514';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(NEW.member_id, 0));
+    IF NOT EXISTS (SELECT 1 FROM iam.member m WHERE m.member_id = NEW.member_id AND m.community_id = NEW.community_id
+        AND (m.status = 'ACTIVE' AND m.deleted_at IS NULL OR EXISTS (
+            SELECT 1 FROM consent.privacy_request r WHERE r.member_id = m.member_id AND r.request_type = 'DELETE'
+              AND r.status = 'PROCESSING' AND NOT EXISTS (SELECT 1 FROM consent.privacy_request_task t
+                  WHERE t.privacy_request_id = r.privacy_request_id AND t.domain_code = 'ANALYTICS' AND t.status = 'COMPLETED')))) THEN
+        RAISE EXCEPTION 'Analytics member is inactive.' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END; $$;
+CREATE OR REPLACE TRIGGER protect_member_pseudonym BEFORE INSERT OR UPDATE ON analytics.member_pseudonym
+FOR EACH ROW EXECUTE FUNCTION analytics.protect_member_pseudonym();
+
+CREATE OR REPLACE FUNCTION analytics.require_product_event_attribution() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE v_member_id varchar(64);
+BEGIN
+    IF NEW.member_pseudonym IS NULL THEN RETURN NEW; END IF;
+    SELECT member_id INTO v_member_id FROM analytics.member_pseudonym
+    WHERE community_id = NEW.community_id AND member_pseudonym = NEW.member_pseudonym;
+    IF v_member_id IS NULL THEN
+        RAISE EXCEPTION 'Analytics attribution is required.' USING ERRCODE = '23514';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(v_member_id, 0));
+    IF NOT EXISTS (SELECT 1 FROM iam.member WHERE member_id = v_member_id AND status = 'ACTIVE' AND deleted_at IS NULL) THEN
+        RAISE EXCEPTION 'Analytics member is inactive.' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END; $$;
+CREATE OR REPLACE TRIGGER require_product_event_attribution BEFORE INSERT OR UPDATE ON analytics.product_event
+FOR EACH ROW EXECUTE FUNCTION analytics.require_product_event_attribution();
+
+-- Stale NLP requests/jobs cannot recreate erased text or vectors after a domain has completed.
+CREATE OR REPLACE FUNCTION nlp.protect_deleted_member_content() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, nlp, iam AS $$
+DECLARE v_member_id varchar(64);
+BEGIN
+    IF TG_TABLE_NAME = 'nlp_intent' THEN
+        IF TG_OP = 'UPDATE' AND NEW.status = 'INACTIVE' AND NEW.original_text = '[deleted]' AND NEW.normalized_text = '[deleted]' THEN RETURN NEW; END IF;
+        v_member_id := NEW.member_id;
+    ELSE
+        SELECT member_id INTO v_member_id FROM nlp.nlp_intent WHERE intent_id = NEW.intent_id;
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(v_member_id, 0));
+    IF NOT EXISTS (SELECT 1 FROM iam.member WHERE member_id = v_member_id AND status = 'ACTIVE' AND deleted_at IS NULL) THEN
+        RAISE EXCEPTION 'NLP member is inactive.' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END; $$;
+CREATE OR REPLACE TRIGGER protect_deleted_member_content BEFORE INSERT OR UPDATE ON nlp.nlp_intent
+FOR EACH ROW EXECUTE FUNCTION nlp.protect_deleted_member_content();
+CREATE OR REPLACE TRIGGER protect_deleted_member_content BEFORE INSERT OR UPDATE ON nlp.nlp_embedding
+FOR EACH ROW EXECUTE FUNCTION nlp.protect_deleted_member_content();
+
+CREATE OR REPLACE TRIGGER set_row_version BEFORE UPDATE ON consent.privacy_deletion_resource
+FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+CREATE OR REPLACE TRIGGER set_row_version BEFORE UPDATE ON consent.privacy_deletion_asset
+FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+CREATE OR REPLACE TRIGGER set_row_version BEFORE UPDATE ON analytics.member_privacy_state
+FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+CREATE OR REPLACE TRIGGER set_row_version BEFORE UPDATE ON analytics.member_pseudonym
+FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON consent.privacy_deletion_resource, consent.privacy_deletion_asset,
+    analytics.member_privacy_state, analytics.member_pseudonym TO olga_dml_writer;
+GRANT USAGE, SELECT ON SEQUENCE consent.privacy_deletion_resource_privacy_deletion_resource_id_seq,
+    consent.privacy_deletion_asset_privacy_deletion_asset_id_seq,
+    analytics.member_privacy_state_member_privacy_state_id_seq,
+    analytics.member_pseudonym_member_pseudonym_id_seq TO olga_dml_writer;
+GRANT SELECT ON consent.privacy_deletion_resource, consent.privacy_deletion_asset,
+    analytics.member_privacy_state, analytics.member_pseudonym TO olga_reader;
+REVOKE ALL ON FUNCTION analytics.initialize_member_privacy_state(), analytics.protect_member_pseudonym(),
+    analytics.require_product_event_attribution(), nlp.protect_deleted_member_content() FROM PUBLIC;
+
 -- ======================== VERIFICATION ========================
 INSERT INTO notification.notification_policy (
     community_id, purpose_code, channel, policy_version, status, member_opt_out_allowed,
@@ -7732,7 +7904,7 @@ DECLARE
         'social.connection_request','social.connection','social.member_block','social.member_report','social.contact_record','social.contact_identifier','social.contact_link','social.invite_batch','social.invitation','social.meeting_confirmation','social.contact_link_event','social.sci_rollup','social.contact_suppression','social.sci_product_config','social.sci_member_state','social.sci_goal','social.sci_goal_milestone','social.sci_contact_projection','social.sci_summary_projection','social.sci_snapshot','social.sci_band_change','social.relationship_outcome','social.relationship_outcome_party','social.relationship_outcome_confirmation','social.sci_relationship_projection','social.sci_relationship_history','social.sci_reach_out_projection',
         'chat.conversation','chat.conversation_participant','chat.message','chat.message_receipt',
         'storage.file_asset','storage.file_asset_link',
-        'notification.notification_policy','notification.notification_preference','notification.push_token','notification.notification','notification.notification_delivery_attempt',
+        'notification.notification_policy','notification.notification_preference','notification.push_token','notification.notification','notification.notification_delivery_attempt','notification.chat_push_delivery',
         'nlp.nlp_intent','nlp.nlp_embedding','nlp.nlp_model_version','nlp.nlp_ranking_config','nlp.nlp_processing_job','nlp.match_request','nlp.nlp_match_result','nlp.nlp_feedback','nlp.match_suppression','nlp.evaluation_dataset','nlp.evaluation_pair','nlp.evaluation_run','nlp.venture_intent_set','nlp.sci_scoring_config','nlp.sci_calibration','nlp.sci_scoring_job','nlp.sci_link_score','nlp.sci_estimated_contact_embedding','nlp.sci_link_score_history',
         'moderation.moderation_case','moderation.moderation_action','moderation.content_rule','moderation.content_scan',
         'ops.outbox_event','ops.idempotency_record','ops.background_job','ops.sync_change','ops.retention_policy','ops.retention_execution','ops.audit_event','ops.sci_change_approval',
