@@ -200,6 +200,16 @@ fixture rows and is safe to rerun.
 - The owned system-period trigger writes selected reference/configuration history without granting
   application roles direct access to history tables.
 
+## Automatic account deletion
+
+Apply `migrations/023_resumable_privacy_deletion.sql` after `022` and before deploying the matching Core API/worker and mobile/admin clients. It reuses the privacy task ledger, adds durable reference manifests, and tracks analytics attribution per member. The generated full setup includes the same body.
+
+Every attributed analytics producer must register the actual `(member_id, community_id, member_pseudonym, source_code)` in `analytics.member_pseudonym` before inserting events. Register every historical/key-version alias. The database rejects new unattributed pseudonyms and writes for deleted accounts. It does not invent a new hash scheme.
+
+For pre-existing members, `analytics.member_privacy_state.legacy_verified_at` is unset when legacy attributed events exist. The analytics owner must backfill aliases and stamp this field only after verifying complete attribution or verified absence for that member. Deletion still removes other domains while this member-specific task waits; another member's analytics cannot block it. Members registered after migration are automatically covered. Mapping backfill remains possible during an incomplete analytics deletion; new event ingestion for the inactive member stays blocked.
+
+The worker handles existing `PROCESSING` and `VERIFIED` deletion requests automatically. Legacy `OPEN` requests still require identity verification. Completed task evidence survives retries. Repeated failures create one durable attention event and appear in the admin attention queue. The SQL changes only schema/attribution coverage; it does not run deletion or mark legacy requests completed.
+
 ## Chat push deduplication
 
 Apply `migrations/022_chat_push_delivery.sql` as the migration identity before deploying
