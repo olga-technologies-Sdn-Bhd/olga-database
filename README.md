@@ -218,3 +218,7 @@ Claims are durable per message, recipient and device. Keep them while their mess
 or outbox events can be replayed. Claims are recorded before provider submission:
 an interrupted or uncertain send may miss a push rather than send a duplicate.
 The message remains available through chat REST/sync.
+
+### Member authentication
+
+Apply `migrations/024_member_sessions.sql` after `023` and before the matching Core/NLP deployment. It adds hashed, revocable opaque bearer credentials to `iam.auth_session`; existing sessions do not become credentials. Deploy mobile in the same release: legacy `X-Member-Id` calls are rejected. Full setup includes this migration. Raw bearer tokens are never stored.

@@ -7883,6 +7883,24 @@ GRANT SELECT ON consent.privacy_deletion_resource, consent.privacy_deletion_asse
 REVOKE ALL ON FUNCTION analytics.initialize_member_privacy_state(), analytics.protect_member_pseudonym(),
     analytics.require_product_event_attribution(), nlp.protect_deleted_member_content() FROM PUBLIC;
 
+-- ======================== MEMBER SESSIONS ========================
+
+ALTER TABLE iam.auth_session ADD COLUMN IF NOT EXISTS token_hash char(64);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_auth_session_token_hash ON iam.auth_session(token_hash) WHERE token_hash IS NOT NULL;
+-- Existing metadata-only sessions cannot authenticate; no raw credentials are stored.
+CREATE OR REPLACE FUNCTION iam.resolve_member_session(p_token_hash text)
+RETURNS TABLE(session_id varchar(64), member_id varchar(64))
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, iam
+AS $function$
+    SELECT s.session_id, s.member_id
+    FROM iam.auth_session s JOIN iam.member m ON m.member_id = s.member_id
+    WHERE s.token_hash = p_token_hash::char(64) AND s.revoked_at IS NULL
+      AND s.expires_at > CURRENT_TIMESTAMP AND m.status = 'ACTIVE' AND m.deleted_at IS NULL
+$function$;
+REVOKE ALL ON FUNCTION iam.resolve_member_session(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION iam.resolve_member_session(text) TO olga_dml_writer;
+
 -- ======================== VERIFICATION ========================
 INSERT INTO notification.notification_policy (
     community_id, purpose_code, channel, policy_version, status, member_opt_out_allowed,

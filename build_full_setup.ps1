@@ -28,6 +28,7 @@ $sections = @(
     @{ Label = 'VENUE AVAILABILITY'; File = 'migrations/021_venue_availability.sql'; BodyOnly = $true },
     @{ Label = 'CHAT PUSH DELIVERY'; File = 'migrations/022_chat_push_delivery.sql'; BodyOnly = $true },
     @{ Label = 'RESUMABLE PRIVACY DELETION'; File = 'migrations/023_resumable_privacy_deletion.sql'; BodyOnly = $true },
+    @{ Label = 'MEMBER SESSIONS'; File = 'migrations/024_member_sessions.sql'; BodyOnly = $true },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()
