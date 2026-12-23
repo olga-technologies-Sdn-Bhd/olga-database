@@ -33,6 +33,7 @@ $sections = @(
     @{ Label = 'SCI ATOMIC PUBLICATION'; File = 'migrations/027_sci_atomic_publication.sql'; BodyOnly = $true },
     @{ Label = 'GO LIVE'; File = 'migrations/028_go_live.sql'; BodyOnly = $true },
     @{ Label = 'LIVE RELIABILITY'; File = 'migrations/029_live_reliability.sql'; BodyOnly = $true },
+    @{ Label = 'SCI AND NEARBY RELIABILITY'; File = 'migrations/030_sci_nearby_reliability.sql'; BodyOnly = $true },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()
