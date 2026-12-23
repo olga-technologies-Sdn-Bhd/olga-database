@@ -31,6 +31,8 @@ $sections = @(
     @{ Label = 'MEMBER SESSIONS'; File = 'migrations/024_member_sessions.sql'; BodyOnly = $true },
     @{ Label = 'ENTRA ACCOUNT DELETION'; File = 'migrations/025_entra_account_deletion.sql'; BodyOnly = $true },
     @{ Label = 'SCI ATOMIC PUBLICATION'; File = 'migrations/027_sci_atomic_publication.sql'; BodyOnly = $true },
+    @{ Label = 'GO LIVE'; File = 'migrations/028_go_live.sql'; BodyOnly = $true },
+    @{ Label = 'LIVE RELIABILITY'; File = 'migrations/029_live_reliability.sql'; BodyOnly = $true },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()

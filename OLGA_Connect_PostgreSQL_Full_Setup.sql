@@ -8483,6 +8483,209 @@ BEGIN
 END;
 $verify$;
 
+-- ======================== GO LIVE ========================
+
+-- Visibility is opt-in. Expiring intent text alone never grants presence.
+CREATE TABLE IF NOT EXISTS core.live_preference (
+    member_id varchar(64) PRIMARY KEY REFERENCES iam.member(member_id) ON DELETE CASCADE,
+    paused boolean NOT NULL DEFAULT false,
+    commit_from varchar(16) NOT NULL DEFAULT 'fits' CHECK (commit_from IN ('fits','above70','sci')),
+    general_until timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    row_version bigint NOT NULL DEFAULT 1,
+    CHECK (NOT paused OR general_until IS NULL)
+);
+CREATE OR REPLACE TRIGGER set_row_version BEFORE UPDATE ON core.live_preference
+FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+GRANT SELECT, INSERT, UPDATE, DELETE ON core.live_preference TO olga_dml_writer;
+
+-- Preserve only already active sharing, never short-lived onboarding drafts.
+-- ON CONFLICT prevents rerunning the migration from restoring stopped members.
+INSERT INTO core.live_preference(member_id,general_until)
+SELECT w.member_id,max(w.expires_at)
+FROM nlp.nlp_intent w JOIN iam.member m ON m.member_id=w.member_id
+WHERE w.context_id='GENERAL' AND w.intent_type='WANT' AND w.status='MATCH_READY'
+  AND w.expires_at>CURRENT_TIMESTAMP+interval '2 minutes' AND m.status='ACTIVE'
+  AND m.deleted_at IS NULL AND EXISTS (
+    SELECT 1 FROM nlp.nlp_intent o WHERE o.member_id=w.member_id AND o.context_id='GENERAL'
+    AND o.intent_type='OFFER' AND o.status='MATCH_READY' AND o.expires_at>CURRENT_TIMESTAMP)
+GROUP BY w.member_id ON CONFLICT (member_id) DO NOTHING;
+
+CREATE INDEX IF NOT EXISTS ix_outbox_request_recovery ON ops.outbox_event(occurred_at DESC)
+WHERE exhausted_at IS NOT NULL AND event_type='ConnectionRequestCreated.v1';
+
+CREATE OR REPLACE VIEW nlp.vw_member_context_eligibility
+AS
+WITH latest_consent AS MATERIALIZED (
+    SELECT DISTINCT ON (mc.member_id, cp.purpose_code)
+           mc.member_consent_id, mc.member_id, cp.purpose_code, mc.decision, mc.withdrawn_at
+    FROM consent.member_consent mc
+    JOIN consent.consent_policy cp ON cp.policy_id = mc.policy_id
+    WHERE cp.effective_from <= CURRENT_TIMESTAMP AND cp.retired_at IS NULL
+    ORDER BY mc.member_id, cp.purpose_code, mc.captured_at DESC, mc.member_consent_id DESC
+), granted_consent AS (
+    SELECT member_id, purpose_code
+    FROM latest_consent
+    WHERE decision = 'GRANTED' AND withdrawn_at IS NULL
+), active_event_policy AS (
+    SELECT p.*
+    FROM event.event_matching_policy p
+    WHERE p.status = 'ACTIVE' AND p.effective_from <= CURRENT_TIMESTAMP
+      AND (p.effective_to IS NULL OR p.effective_to > CURRENT_TIMESTAMP)
+), valid_live_session AS MATERIALIZED (
+    SELECT ls.live_session_id, ls.event_id, ls.member_id, ls.active_until
+    FROM event.live_mode_session ls
+    JOIN latest_consent lc
+      ON lc.member_consent_id = ls.consent_record_id
+     AND lc.member_id = ls.member_id
+     AND lc.purpose_code = 'LIVE_MODE'
+     AND lc.decision = 'GRANTED'
+     AND lc.withdrawn_at IS NULL
+    WHERE ls.status = 'ACTIVE'
+      AND ls.active_until > CURRENT_TIMESTAMP
+)
+SELECT m.member_id, CAST('GENERAL' AS varchar(64)) AS context_id,
+       COALESCE(NOT pref.paused AND pref.general_until > CURRENT_TIMESTAMP AND EXISTS (
+           SELECT 1 FROM nlp.nlp_intent w
+           WHERE w.member_id=m.member_id AND w.context_id='GENERAL' AND w.intent_type='WANT'
+             AND w.status='MATCH_READY' AND w.expires_at>CURRENT_TIMESTAMP
+       ), false) AS is_live,
+       (CASE WHEN m.status = 'ACTIVE' AND p.profile_status = 'ACTIVE' AND p.visibility <> 'HIDDEN' THEN true ELSE false END) AS is_visible,
+       EXISTS (SELECT 1 FROM granted_consent gc WHERE gc.member_id = m.member_id AND gc.purpose_code IN ('MATCH','MATCHING')) AS has_consent,
+       (CASE WHEN m.status = 'SUSPENDED' OR m.suspended_at IS NOT NULL THEN true ELSE false END) AS is_suspended,
+       (CASE WHEN m.status = 'DELETED' OR m.deleted_at IS NOT NULL THEN true ELSE false END) AS is_deleted,
+       m.community_id
+FROM iam.member m
+JOIN core.member_profile p ON p.member_id = m.member_id
+LEFT JOIN core.live_preference pref ON pref.member_id=m.member_id
+UNION ALL
+SELECT m.member_id, e.event_id,
+       (CASE WHEN (ep.live_mode_required IS FALSE OR ls.live_session_id IS NOT NULL)
+                   AND (ep.proximity_mode <> 'COARSE_CELL' OR EXISTS (
+                       SELECT 1 FROM event.event_presence pr
+                       WHERE pr.live_session_id = ls.live_session_id
+                         AND pr.observed_at >= CURRENT_TIMESTAMP - make_interval(mins => ep.max_presence_age_minutes)
+                         AND pr.expires_at > CURRENT_TIMESTAMP
+                   )) THEN true ELSE false END) AS is_live,
+       (CASE WHEN m.status = 'ACTIVE' AND p.profile_status = 'ACTIVE' AND p.visibility <> 'HIDDEN' THEN true ELSE false END) AS is_visible,
+       EXISTS (SELECT 1 FROM granted_consent gc WHERE gc.member_id = m.member_id AND gc.purpose_code IN ('MATCH','MATCHING')) AS has_consent,
+       (CASE WHEN m.status = 'SUSPENDED' OR m.suspended_at IS NOT NULL THEN true ELSE false END) AS is_suspended,
+       (CASE WHEN m.status = 'DELETED' OR m.deleted_at IS NOT NULL THEN true ELSE false END) AS is_deleted,
+       m.community_id
+FROM event.event e
+JOIN active_event_policy ep ON ep.event_id = e.event_id
+JOIN event.event_registration er ON er.event_id = e.event_id
+JOIN iam.member m ON m.member_id = er.member_id AND m.community_id = e.community_id
+JOIN core.member_profile p ON p.member_id = m.member_id
+LEFT JOIN core.live_preference pref ON pref.member_id=m.member_id
+LEFT JOIN valid_live_session ls ON ls.event_id = e.event_id AND ls.member_id = m.member_id
+WHERE e.status = 'ACTIVE' AND e.live_mode_enabled AND NOT COALESCE(pref.paused,false)
+  AND CURRENT_TIMESTAMP >= e.starts_at AND CURRENT_TIMESTAMP < e.ends_at
+  AND (ep.registration_required IS FALSE OR er.status IN ('REGISTERED','CHECKED_IN'))
+  AND (ep.check_in_required IS FALSE OR er.status = 'CHECKED_IN');
+
+-- ======================== LIVE RELIABILITY ========================
+-- Serialize legacy writes with installation of the trigger. Only the first
+-- upgrade may infer grants from WANTs. A rerun must ignore newer private saves.
+LOCK TABLE nlp.nlp_intent IN SHARE ROW EXCLUSIVE MODE;
+DO $upgrade$
+DECLARE
+    first_upgrade boolean := NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema='core' AND table_name='live_preference' AND column_name='general_share_id');
+BEGIN
+    ALTER TABLE core.live_preference
+        ADD COLUMN IF NOT EXISTS general_share_id varchar(64),
+        ADD COLUMN IF NOT EXISTS privacy_initialized boolean NOT NULL DEFAULT false;
+    IF first_upgrade THEN
+        -- Legacy stops between 028 and 029 only inactivated the WANT.
+        -- Reconcile untouched 028 grants before assigning any share IDs.
+        WITH latest AS (
+            SELECT DISTINCT ON (w.member_id) w.member_id,w.status,w.expires_at,w.updated_at
+            FROM nlp.nlp_intent w JOIN iam.member m ON m.member_id=w.member_id
+            WHERE w.context_id='GENERAL' AND w.intent_type='WANT'
+              AND m.status='ACTIVE' AND m.deleted_at IS NULL
+            ORDER BY w.member_id,w.updated_at DESC,w.intent_id DESC
+        ), eligible AS (
+            SELECT * FROM latest WHERE status IN ('MATCH_READY','PROCESSING')
+              AND expires_at>CURRENT_TIMESTAMP+interval '2 minutes'
+        ), reconcile AS (
+            SELECT p.member_id,
+                   CASE WHEN w.member_id IS NULL OR w.status IN ('INACTIVE','FAILED') OR w.expires_at<=CURRENT_TIMESTAMP
+                             OR (w.updated_at>p.updated_at AND w.expires_at<p.general_until
+                                 AND w.expires_at<=w.updated_at+interval '2 minutes')
+                        THEN NULL
+                        WHEN p.general_until<=CURRENT_TIMESTAMP AND w.updated_at>p.updated_at
+                             AND w.status IN ('MATCH_READY','PROCESSING') AND w.expires_at>CURRENT_TIMESTAMP+interval '2 minutes'
+                        THEN w.expires_at
+                        ELSE LEAST(p.general_until,w.expires_at)
+                   END AS until_at
+            FROM core.live_preference p LEFT JOIN latest w ON w.member_id=p.member_id
+            WHERE p.general_until IS NOT NULL AND p.row_version=1
+              AND p.general_share_id IS NULL AND NOT p.privacy_initialized
+              AND NOT p.paused AND p.commit_from='fits'
+        ), refreshed AS (
+            UPDATE core.live_preference p
+            SET general_until=r.until_at,updated_at=CURRENT_TIMESTAMP
+            FROM reconcile r
+            WHERE p.member_id=r.member_id AND p.general_until IS DISTINCT FROM r.until_at
+            RETURNING p.member_id
+        )
+        INSERT INTO core.live_preference(member_id,general_until)
+        SELECT w.member_id,w.expires_at FROM eligible w
+        WHERE NOT EXISTS (SELECT 1 FROM core.live_preference p WHERE p.member_id=w.member_id)
+        ON CONFLICT (member_id) DO NOTHING;
+    END IF;
+END;
+$upgrade$;
+
+-- Preserve restrictive choices even if an earlier API revision already wrote them.
+UPDATE core.live_preference SET privacy_initialized=true
+WHERE NOT privacy_initialized AND (paused OR commit_from <> 'fits');
+
+-- Persist the actual request selected when an invitation reuses an open pair.
+ALTER TABLE social.invitation ADD COLUMN IF NOT EXISTS resolved_request_id varchar(64);
+
+ALTER TABLE social.connection_request
+    ADD COLUMN IF NOT EXISTS creation_hash varchar(64),
+    ADD COLUMN IF NOT EXISTS nearby_id varchar(64);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_connection_request_sender_nearby
+    ON social.connection_request(sender_member_id,nearby_id) WHERE nearby_id IS NOT NULL;
+
+-- Old clients save a long-lived WANT without a separate publish call.
+-- Only a client write can start sharing. An embedding completion cannot restart it.
+CREATE OR REPLACE FUNCTION core.sync_legacy_general_sharing()
+RETURNS trigger LANGUAGE plpgsql AS $legacy$
+BEGIN
+    IF NEW.context_id <> 'GENERAL' OR NEW.intent_type <> 'WANT'
+       OR current_setting('olga.explicit_sharing',true) = 'on' THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.status = 'INACTIVE' THEN
+        UPDATE core.live_preference SET general_until=NULL, general_share_id=NULL, updated_at=CURRENT_TIMESTAMP
+        WHERE member_id=NEW.member_id AND general_until IS NOT NULL;
+    ELSIF NEW.status = 'PROCESSING' AND NEW.expires_at > CURRENT_TIMESTAMP + interval '2 minutes' THEN
+        INSERT INTO core.live_preference AS p(member_id,general_until,general_share_id)
+        VALUES (NEW.member_id,NEW.expires_at,gen_random_uuid()::text)
+        ON CONFLICT (member_id) DO UPDATE
+            SET general_until=EXCLUDED.general_until, general_share_id=EXCLUDED.general_share_id, updated_at=CURRENT_TIMESTAMP
+            WHERE NOT p.paused AND p.general_until IS DISTINCT FROM EXCLUDED.general_until;
+    END IF;
+    RETURN NEW;
+END;
+$legacy$;
+CREATE OR REPLACE TRIGGER sync_legacy_general_sharing
+AFTER INSERT OR UPDATE OF status,expires_at ON nlp.nlp_intent
+FOR EACH ROW EXECUTE FUNCTION core.sync_legacy_general_sharing();
+
+UPDATE core.live_preference SET general_share_id=gen_random_uuid()::text
+WHERE general_until>CURRENT_TIMESTAMP AND general_share_id IS NULL;
+
+CREATE INDEX IF NOT EXISTS ix_request_push_recovery
+    ON notification.notification(resource_id,member_id)
+    WHERE purpose_code='CONNECTION_REQUEST' AND channel='PUSH';
+
 -- ======================== VERIFICATION ========================
 INSERT INTO notification.notification_policy (
     community_id, purpose_code, channel, policy_version, status, member_opt_out_allowed,
