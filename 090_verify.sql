@@ -89,6 +89,14 @@ BEGIN
         IF to_regclass(item) IS NULL THEN RAISE EXCEPTION 'Required temporal history table is missing: %', item; END IF;
     END LOOP;
     FOREACH item IN ARRAY expected_history_source_tables LOOP
+        IF (SELECT array_agg(format('%I:%s', attname, format_type(atttypid, atttypmod)) ORDER BY attnum)
+              FROM pg_attribute WHERE attrelid = item::regclass AND attnum > 0 AND NOT attisdropped)
+           IS DISTINCT FROM
+           (SELECT array_agg(format('%I:%s', attname, format_type(atttypid, atttypmod)) ORDER BY attnum)
+              FROM pg_attribute WHERE attrelid = format('history.%I', replace(item, '.', '_'))::regclass
+                AND attnum > 0 AND NOT attisdropped) THEN
+            RAISE EXCEPTION 'Temporal history column order or type mismatch for %', item;
+        END IF;
         IF NOT EXISTS (
             SELECT 1 FROM pg_trigger t
             WHERE t.tgrelid = item::regclass AND t.tgname = 'versioning_history'
