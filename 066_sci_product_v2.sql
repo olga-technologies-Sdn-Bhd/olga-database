@@ -495,7 +495,8 @@ CREATE TABLE IF NOT EXISTS social.sci_contact_projection (
     CONSTRAINT ck_sci_contact_projection_band CHECK (band IN ('REPOSITORY','WAITLIST','NETWORK')),
     CONSTRAINT ck_sci_contact_projection_membership CHECK (
         NOT (counts_in_sci AND counts_in_potential)
-        AND (NOT counts_in_sci OR projection_state = 'ACTIVE' AND lifecycle_state = 'CONNECTED' AND band = 'NETWORK' AND NOT is_estimated)
+        AND (NOT counts_in_sci OR projection_state = 'ACTIVE' AND lifecycle_state = 'CONNECTED' AND band = 'NETWORK'
+            AND (NOT is_estimated OR (match_score IS NOT NULL AND match_score>=30)))
         AND (NOT counts_in_potential OR projection_state = 'ACTIVE' AND lifecycle_state <> 'CONNECTED' AND lifecycle_state <> 'REMOVED' AND band = 'NETWORK')
     ),
     CONSTRAINT ck_sci_contact_projection_state CHECK (
@@ -1663,7 +1664,7 @@ INSERT INTO social.sci_product_config (
     'SCI_PRODUCT_V1', 1, 1500, NULL,
     180, 365, 70, 'ACTIVE', CURRENT_TIMESTAMP,
     'initial_founder_approval_2026_11_22', CURRENT_TIMESTAMP,
-    '{"goal_eligible_owner_types":["INDIVIDUAL"],"goal_increment_decision":"PENDING","layer_entry":"VERIFIED_OUTCOMES_ONLY","layer_sizes":[5,15,50,150,1500],"sci_definition":"CONNECTED_PRIMARY_INTENT_MATCH_AT_LEAST_30","sci_cap":null,"peer_comparison":false,"reach_out_initial_page_size":3}'::jsonb
+    '{"goal_eligible_owner_types":["INDIVIDUAL"],"goal_increment_decision":"PENDING","layer_entry":"VERIFIED_OUTCOMES_ONLY","layer_sizes":[5,15,50,150,1500],"sci_definition":"CONNECTED_NETWORK_INCLUDING_ESTIMATES_AT_LEAST_30","sci_cap":null,"peer_comparison":false,"reach_out_initial_page_size":3}'::jsonb
 ) ON CONFLICT (product_config_id) DO UPDATE SET
     approved_by = EXCLUDED.approved_by,
     approved_at = COALESCE(social.sci_product_config.approved_at, EXCLUDED.approved_at),
