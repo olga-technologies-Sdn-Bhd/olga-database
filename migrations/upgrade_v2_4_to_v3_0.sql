@@ -2582,6 +2582,15 @@ ALTER TABLE notification.notification_policy
     ADD COLUMN IF NOT EXISTS rate_limit_group varchar(64) NULL,
     ADD COLUMN IF NOT EXISTS max_per_week smallint NOT NULL DEFAULT 32767,
     ADD COLUMN IF NOT EXISTS rate_limit_bypass boolean NOT NULL DEFAULT false;
+ALTER TABLE history.notification_notification_policy
+    ADD COLUMN IF NOT EXISTS rate_limit_group varchar(64) NULL,
+    ADD COLUMN IF NOT EXISTS max_per_week smallint NOT NULL DEFAULT 32767,
+    ADD COLUMN IF NOT EXISTS rate_limit_bypass boolean NOT NULL DEFAULT false;
+
+CREATE OR REPLACE VIEW history.notification_notification_policy_all AS
+    SELECT * FROM notification.notification_policy
+    UNION ALL
+    SELECT * FROM history.notification_notification_policy;
 SELECT ops.add_constraint_if_missing('notification', 'notification_policy', 'ck_notification_policy_weekly_limit',
     $constraint$CHECK (max_per_week > 0)$constraint$);
 

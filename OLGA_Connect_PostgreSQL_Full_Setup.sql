@@ -5094,6 +5094,15 @@ ALTER TABLE notification.notification_policy
     ADD COLUMN IF NOT EXISTS rate_limit_group varchar(64) NULL,
     ADD COLUMN IF NOT EXISTS max_per_week smallint NOT NULL DEFAULT 32767,
     ADD COLUMN IF NOT EXISTS rate_limit_bypass boolean NOT NULL DEFAULT false;
+ALTER TABLE history.notification_notification_policy
+    ADD COLUMN IF NOT EXISTS rate_limit_group varchar(64) NULL,
+    ADD COLUMN IF NOT EXISTS max_per_week smallint NOT NULL DEFAULT 32767,
+    ADD COLUMN IF NOT EXISTS rate_limit_bypass boolean NOT NULL DEFAULT false;
+
+CREATE OR REPLACE VIEW history.notification_notification_policy_all AS
+    SELECT * FROM notification.notification_policy
+    UNION ALL
+    SELECT * FROM history.notification_notification_policy;
 SELECT ops.add_constraint_if_missing('notification', 'notification_policy', 'ck_notification_policy_weekly_limit',
     $constraint$CHECK (max_per_week > 0)$constraint$);
 
@@ -5413,7 +5422,8 @@ CREATE TABLE IF NOT EXISTS social.sci_contact_projection (
     CONSTRAINT ck_sci_contact_projection_band CHECK (band IN ('REPOSITORY','WAITLIST','NETWORK')),
     CONSTRAINT ck_sci_contact_projection_membership CHECK (
         NOT (counts_in_sci AND counts_in_potential)
-        AND (NOT counts_in_sci OR projection_state = 'ACTIVE' AND lifecycle_state = 'CONNECTED' AND band = 'NETWORK' AND NOT is_estimated)
+        AND (NOT counts_in_sci OR projection_state = 'ACTIVE' AND lifecycle_state = 'CONNECTED' AND band = 'NETWORK'
+            AND (NOT is_estimated OR (match_score IS NOT NULL AND match_score>=30)))
         AND (NOT counts_in_potential OR projection_state = 'ACTIVE' AND lifecycle_state <> 'CONNECTED' AND lifecycle_state <> 'REMOVED' AND band = 'NETWORK')
     ),
     CONSTRAINT ck_sci_contact_projection_state CHECK (
@@ -6581,7 +6591,7 @@ INSERT INTO social.sci_product_config (
     'SCI_PRODUCT_V1', 1, 1500, NULL,
     180, 365, 70, 'ACTIVE', CURRENT_TIMESTAMP,
     'initial_founder_approval_2026_11_22', CURRENT_TIMESTAMP,
-    '{"goal_eligible_owner_types":["INDIVIDUAL"],"goal_increment_decision":"PENDING","layer_entry":"VERIFIED_OUTCOMES_ONLY","layer_sizes":[5,15,50,150,1500],"sci_definition":"CONNECTED_PRIMARY_INTENT_MATCH_AT_LEAST_30","sci_cap":null,"peer_comparison":false,"reach_out_initial_page_size":3}'::jsonb
+    '{"goal_eligible_owner_types":["INDIVIDUAL"],"goal_increment_decision":"PENDING","layer_entry":"VERIFIED_OUTCOMES_ONLY","layer_sizes":[5,15,50,150,1500],"sci_definition":"CONNECTED_NETWORK_INCLUDING_ESTIMATES_AT_LEAST_30","sci_cap":null,"peer_comparison":false,"reach_out_initial_page_size":3}'::jsonb
 ) ON CONFLICT (product_config_id) DO UPDATE SET
     approved_by = EXCLUDED.approved_by,
     approved_at = COALESCE(social.sci_product_config.approved_at, EXCLUDED.approved_at),
@@ -7883,6 +7893,1240 @@ GRANT SELECT ON consent.privacy_deletion_resource, consent.privacy_deletion_asse
 REVOKE ALL ON FUNCTION analytics.initialize_member_privacy_state(), analytics.protect_member_pseudonym(),
     analytics.require_product_event_attribution(), nlp.protect_deleted_member_content() FROM PUBLIC;
 
+-- ======================== MEMBER SESSIONS ========================
+
+ALTER TABLE iam.auth_session ADD COLUMN IF NOT EXISTS token_hash char(64);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_auth_session_token_hash ON iam.auth_session(token_hash) WHERE token_hash IS NOT NULL;
+-- Existing metadata-only sessions cannot authenticate; no raw credentials are stored.
+CREATE OR REPLACE FUNCTION iam.resolve_member_session(p_token_hash text)
+RETURNS TABLE(session_id varchar(64), member_id varchar(64))
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, iam
+AS $function$
+    SELECT s.session_id, s.member_id
+    FROM iam.auth_session s JOIN iam.member m ON m.member_id = s.member_id
+    WHERE s.token_hash = p_token_hash::char(64) AND s.revoked_at IS NULL
+      AND s.expires_at > CURRENT_TIMESTAMP AND m.status = 'ACTIVE' AND m.deleted_at IS NULL
+$function$;
+REVOKE ALL ON FUNCTION iam.resolve_member_session(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION iam.resolve_member_session(text) TO olga_dml_writer;
+
+-- ======================== ENTRA ACCOUNT DELETION ========================
+
+CREATE TABLE IF NOT EXISTS iam.member_entra_account (
+    member_entra_account_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    member_id varchar(64) NOT NULL REFERENCES iam.member (member_id),
+    email_hash char(64) NOT NULL,
+    tenant_id uuid NOT NULL,
+    object_id uuid NOT NULL,
+    row_version bigint NOT NULL DEFAULT 1,
+    UNIQUE (member_id, email_hash, tenant_id, object_id)
+);
+CREATE INDEX IF NOT EXISTS ix_member_entra_account_object ON iam.member_entra_account (tenant_id, object_id);
+CREATE OR REPLACE TRIGGER set_row_version BEFORE UPDATE ON iam.member_entra_account
+FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+GRANT SELECT, INSERT, UPDATE, DELETE ON iam.member_entra_account TO olga_dml_writer;
+GRANT SELECT ON iam.member_entra_account TO olga_reader;
+GRANT USAGE, SELECT ON SEQUENCE iam.member_entra_account_member_entra_account_id_seq TO olga_dml_writer;
+
+-- ======================== SCI ATOMIC PUBLICATION ========================
+-- NULL scored_count identifies legacy deliveries, including partially processed jobs.
+-- Reconcile membership and totals only. No score edits, projection version bumps or rescore jobs.
+ALTER TABLE nlp.sci_scoring_job
+    ADD COLUMN IF NOT EXISTS lease_id uuid,
+    ADD COLUMN IF NOT EXISTS config_row_version bigint,
+    ADD COLUMN IF NOT EXISTS skipped_links bigint[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS scored_links bigint[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS scored_count integer,
+    ADD COLUMN IF NOT EXISTS skipped_count integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS failed_count integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS published_at timestamptz;
+
+ALTER TABLE social.sci_member_state
+    ADD COLUMN IF NOT EXISTS published_job_pk bigint;
+
+DO $constraints$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='nlp.sci_scoring_job'::regclass
+                   AND conname='ck_sci_page_counts') THEN
+        ALTER TABLE nlp.sci_scoring_job ADD CONSTRAINT ck_sci_page_counts
+        CHECK (skipped_count >= 0 AND failed_count >= 0
+        AND (scored_count IS NULL OR (scored_count >= 0 AND processed_count = scored_count + skipped_count))
+        AND (published_at IS NULL OR (status = 'SUCCEEDED' AND failed_count = 0 AND scored_count IS NOT NULL)));
+    END IF;
+END;
+$constraints$;
+
+CREATE INDEX IF NOT EXISTS ix_sci_history_job_link
+    ON nlp.sci_link_score_history (cause_event_id, contact_link_pk) WHERE NOT promoted_to_current;
+CREATE INDEX IF NOT EXISTS ix_sci_unpublished_owner_job
+    ON nlp.sci_scoring_job (owner_member_id, sci_scoring_job_pk DESC)
+    WHERE status='SUCCEEDED' AND scored_count IS NOT NULL AND published_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_sci_unfinished_owner_version
+    ON nlp.sci_scoring_job (owner_member_id, projection_version, sci_scoring_job_pk)
+    WHERE status IN ('PENDING','RUNNING','FAILED');
+
+GRANT UPDATE (lease_id, scored_count, skipped_count, failed_count, skipped_links, scored_links)
+    ON nlp.sci_scoring_job TO olga_nlp_worker;
+GRANT SELECT ON nlp.sci_link_score_history, nlp.sci_scoring_job TO olga_dml_writer;
+GRANT UPDATE (promoted_to_current) ON nlp.sci_link_score_history TO olga_dml_writer;
+GRANT SELECT, INSERT, UPDATE ON nlp.sci_link_score TO olga_dml_writer;
+DO $sequence$
+BEGIN
+    EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO olga_dml_writer',
+        pg_get_serial_sequence('nlp.sci_link_score','sci_link_score_pk'));
+END;
+$sequence$;
+GRANT UPDATE (published_at, skipped_links, scored_links, trigger_member_id) ON nlp.sci_scoring_job TO olga_dml_writer;
+
+-- A zero-row page can also mean the owner embeddings are missing. Lock the
+-- current revision even for a zero-contact owner and distinguish these cases.
+CREATE OR REPLACE FUNCTION nlp.lock_sci_job_inputs(p_job_id varchar, p_lease_id uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $body$
+DECLARE
+    intent_pk bigint;
+    config_version bigint;
+    pinned_version bigint;
+    lease_deadline timestamptz;
+BEGIN
+    SELECT s.primary_intent_set_pk, j.config_row_version, j.locked_until INTO intent_pk, pinned_version, lease_deadline
+    FROM nlp.sci_scoring_job j
+    JOIN social.sci_member_state s ON s.owner_member_id = j.owner_member_id
+        AND s.current_projection_version = j.projection_version AND s.primary_venture_pk = j.venture_pk
+    WHERE j.job_id = p_job_id AND j.status = 'RUNNING' AND j.lease_id = p_lease_id
+      AND (s.published_job_pk IS NULL OR s.published_job_pk < j.sci_scoring_job_pk)
+    FOR SHARE OF s FOR UPDATE OF j;
+    IF intent_pk IS NULL THEN RETURN false; END IF;
+    IF lease_deadline IS NULL OR lease_deadline <= clock_timestamp() THEN
+        RAISE EXCEPTION 'SCI_LEASE_LOST' USING ERRCODE = 'P0273';
+    END IF;
+    SELECT row_version INTO STRICT config_version FROM nlp.sci_scoring_config
+    WHERE scoring_config_id='SCI_GLOBAL_V2' AND status='ACTIVE' FOR SHARE;
+    IF pinned_version IS NULL THEN
+        UPDATE nlp.sci_scoring_job SET config_row_version=config_version WHERE job_id=p_job_id;
+    ELSIF pinned_version <> config_version THEN
+        RAISE EXCEPTION 'SCI_CONFIG_CHANGED' USING ERRCODE = 'P0272';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM nlp.venture_intent_set v
+        JOIN nlp.nlp_intent i ON i.venture_intent_set_pk = v.venture_intent_set_pk
+        JOIN nlp.nlp_embedding e ON e.intent_id = i.intent_id AND e.normalized_hash = i.normalized_hash
+        JOIN nlp.nlp_model_version m ON m.model_version = e.model_version
+            AND m.preprocessing_version = i.preprocessing_version
+        WHERE v.venture_intent_set_pk = intent_pk AND v.status = 'ACTIVE'
+          AND i.intent_type IN ('OFFER','WANT') AND i.status = 'MATCH_READY'
+          AND e.status = 'ACTIVE' AND m.status = 'ACTIVE' AND m.dimensions = 1536
+        GROUP BY m.model_version, m.preprocessing_version HAVING count(DISTINCT i.intent_type) = 2
+    ) THEN
+        RAISE EXCEPTION 'SCI_OWNER_INPUTS_MISSING' USING ERRCODE = 'P0271';
+    END IF;
+    RETURN true;
+END;
+$body$;
+REVOKE ALL ON FUNCTION nlp.lock_sci_job_inputs(varchar, uuid) FROM PUBLIC, olga_dml_writer;
+GRANT EXECUTE ON FUNCTION nlp.lock_sci_job_inputs(varchar, uuid) TO olga_nlp_worker, olga_dml_writer;
+
+-- Frozen rows retain score history, but cannot retain an active relationship layer.
+CREATE OR REPLACE FUNCTION social.clear_inactive_sci_layer()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $body$
+BEGIN
+    NEW.layer_code := NULL;
+    NEW.layer_ordinal := NULL;
+    RETURN NEW;
+END;
+$body$;
+REVOKE ALL ON FUNCTION social.clear_inactive_sci_layer() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER clear_inactive_sci_layer
+BEFORE UPDATE ON social.sci_contact_projection
+FOR EACH ROW WHEN (NOT NEW.counts_in_sci OR NEW.outcome_points <= 0)
+EXECUTE FUNCTION social.clear_inactive_sci_layer();
+
+-- The NLP role can read only eligible general profiles. It has no direct
+-- contact/member table access and cannot insert arbitrary scoring jobs.
+CREATE OR REPLACE VIEW nlp.sci_profile_embedding_inputs WITH (security_barrier=true) AS
+SELECT l.contact_link_pk,l.owner_member_id,l.contact_member_id,s.primary_venture_pk,
+       p.headline,p.role_category,p.professional_summary,p.updated_at
+FROM social.contact_link l
+JOIN social.contact_record r ON r.contact_record_pk=l.contact_record_pk AND r.status='ACTIVE'
+JOIN iam.member m ON m.member_id=l.contact_member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL
+JOIN core.member_profile p ON p.member_id=m.member_id AND p.profile_status='ACTIVE'
+JOIN social.sci_member_state s ON s.owner_member_id=l.owner_member_id AND s.primary_intent_set_pk IS NOT NULL
+WHERE l.lifecycle_state IN ('INVITED','JOINED','REQUEST_PENDING','CONNECTED')
+  AND (l.lifecycle_state='CONNECTED' OR r.expires_at IS NULL OR r.expires_at>CURRENT_TIMESTAMP)
+  AND (p.visibility IN ('PUBLIC','MEMBERS') OR (p.visibility='CONNECTED' AND l.lifecycle_state='CONNECTED'
+       AND l.display_state='ACTIVE' AND EXISTS (
+           SELECT 1 FROM social.connection c WHERE c.connection_id=l.connection_id AND c.status='ACTIVE'
+             AND c.member_low_id=least(l.owner_member_id,l.contact_member_id)
+             AND c.member_high_id=greatest(l.owner_member_id,l.contact_member_id))))
+  AND concat_ws('',p.headline,p.role_category,p.professional_summary)<>''
+  AND NOT EXISTS (SELECT 1 FROM social.sci_member_state c
+                  WHERE c.owner_member_id=l.contact_member_id AND c.primary_intent_set_pk IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+      AND ((b.blocker_member_id=l.owner_member_id AND b.blocked_member_id=l.contact_member_id)
+        OR (b.blocker_member_id=l.contact_member_id AND b.blocked_member_id=l.owner_member_id)));
+REVOKE ALL ON nlp.sci_profile_embedding_inputs FROM PUBLIC, olga_reader, olga_dml_writer;
+GRANT SELECT ON nlp.sci_profile_embedding_inputs TO olga_nlp_worker, olga_dml_writer;
+
+CREATE OR REPLACE FUNCTION nlp.queue_sci_profile_if_current(
+    p_link bigint, p_owner varchar, p_contact varchar, p_venture bigint, p_updated timestamptz,
+    p_job varchar, p_dedupe varchar)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $body$
+BEGIN
+    PERFORM 1 FROM social.contact_link WHERE contact_link_pk=p_link AND owner_member_id=p_owner
+        AND contact_member_id=p_contact FOR UPDATE;
+    IF NOT FOUND THEN RETURN false; END IF;
+    PERFORM 1 FROM nlp.sci_profile_embedding_inputs i
+    JOIN core.member_profile p ON p.member_id=i.contact_member_id AND p.updated_at=p_updated
+    JOIN social.sci_member_state s ON s.owner_member_id=i.owner_member_id AND s.primary_venture_pk=p_venture
+    WHERE i.contact_link_pk=p_link AND i.updated_at=p_updated AND i.primary_venture_pk=p_venture
+    FOR SHARE OF p,s;
+    IF NOT FOUND THEN RETURN false; END IF;
+    INSERT INTO nlp.sci_scoring_job(job_id,owner_member_id,venture_pk,trigger_member_id,trigger_type,dedupe_key)
+    VALUES(p_job,p_owner,p_venture,p_contact,'CONTACT_PROFILE_CHANGED',p_dedupe)
+    ON CONFLICT(dedupe_key) DO NOTHING;
+    RETURN true;
+END;
+$body$;
+REVOKE ALL ON FUNCTION nlp.queue_sci_profile_if_current(bigint,varchar,varchar,bigint,timestamptz,varchar,varchar)
+    FROM PUBLIC, olga_dml_writer;
+GRANT EXECUTE ON FUNCTION nlp.queue_sci_profile_if_current(bigint,varchar,varchar,bigint,timestamptz,varchar,varchar)
+    TO olga_nlp_worker, olga_dml_writer;
+
+-- An estimate describes the source of a score, not the connection status.
+-- Only a live, matching connection can qualify. Never recalculate a score here.
+ALTER TABLE social.sci_contact_projection DROP CONSTRAINT IF EXISTS ck_sci_contact_projection_membership;
+ALTER TABLE social.sci_contact_projection ADD CONSTRAINT ck_sci_contact_projection_membership CHECK (
+    NOT (counts_in_sci AND counts_in_potential)
+    AND (NOT counts_in_sci OR (projection_state='ACTIVE' AND lifecycle_state='CONNECTED'
+        AND band='NETWORK' AND (NOT is_estimated OR (match_score IS NOT NULL AND match_score>=30))))
+    AND (NOT counts_in_potential OR (projection_state='ACTIVE' AND lifecycle_state NOT IN ('CONNECTED','REMOVED')
+        AND band='NETWORK'))
+);
+
+ALTER TABLE social.sci_contact_projection DROP CONSTRAINT IF EXISTS ck_sci_contact_projection_state;
+ALTER TABLE social.sci_contact_projection ADD CONSTRAINT ck_sci_contact_projection_state CHECK (
+    (projection_state='ACTIVE' AND frozen_at IS NULL AND freeze_reason IS NULL)
+    OR (projection_state IN ('FROZEN','FORMER_MEMBER') AND frozen_at IS NOT NULL
+        AND freeze_reason IN ('REMOVED','BLOCKED','FORMER_MEMBER','CONTEXT_CHANGED','PROFILE_HIDDEN')
+        AND NOT counts_in_sci AND NOT counts_in_potential)
+);
+
+CREATE OR REPLACE VIEW social.sci_active_connection AS
+SELECT l.contact_link_pk,l.owner_member_id
+FROM social.contact_link l
+JOIN social.connection c ON c.connection_id=l.connection_id AND c.status='ACTIVE'
+    AND c.member_low_id=least(l.owner_member_id,l.contact_member_id)
+    AND c.member_high_id=greatest(l.owner_member_id,l.contact_member_id)
+JOIN social.contact_record r ON r.contact_record_pk=l.contact_record_pk AND r.status='ACTIVE'
+JOIN iam.member m ON m.member_id=l.contact_member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL
+WHERE l.lifecycle_state='CONNECTED' AND l.display_state='ACTIVE'
+  AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+      AND ((b.blocker_member_id=l.owner_member_id AND b.blocked_member_id=l.contact_member_id)
+        OR (b.blocker_member_id=l.contact_member_id AND b.blocked_member_id=l.owner_member_id)));
+
+-- Imported estimates with no member are not sourced from a member profile.
+CREATE OR REPLACE VIEW social.sci_visible_profile_link AS
+SELECT l.contact_link_pk
+FROM social.contact_link l
+JOIN core.member_profile p ON p.member_id=l.contact_member_id AND p.profile_status='ACTIVE'
+JOIN iam.member m ON m.member_id=p.member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL
+LEFT JOIN social.sci_active_connection a ON a.contact_link_pk=l.contact_link_pk
+WHERE p.visibility IN ('PUBLIC','MEMBERS') OR (p.visibility='CONNECTED' AND a.contact_link_pk IS NOT NULL);
+
+-- Apply profile visibility when reading older embeddings too.
+CREATE OR REPLACE FUNCTION nlp.get_sci_v2_scoring_candidates(
+    p_owner_member_id varchar(64),
+    p_after_link_pk bigint DEFAULT 0,
+    p_max_rows int DEFAULT 200
+)
+RETURNS TABLE (
+    contact_link_pk bigint,
+    link_id varchar(64),
+    contact_member_id varchar(64),
+    lifecycle_state varchar(20),
+    owner_venture_pk bigint,
+    owner_intent_set_pk bigint,
+    contact_intent_set_pk bigint,
+    owner_structured_intent jsonb,
+    contact_structured_intent jsonb,
+    forward_cosine_distance double precision,
+    reverse_cosine_distance double precision,
+    is_estimated boolean,
+    contact_intent_updated_at timestamptz,
+    model_version varchar(128),
+    preprocessing_version varchar(128)
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, core, iam, social, nlp
+AS $function$
+BEGIN
+    IF p_max_rows NOT BETWEEN 50 AND 200 THEN
+        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'max_rows must be between 50 and 200.';
+    END IF;
+    IF p_after_link_pk < 0 THEN
+        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'after_link_pk cannot be negative.';
+    END IF;
+
+    RETURN QUERY
+    WITH owner_scope AS MATERIALIZED (
+        SELECT state.primary_venture_pk AS venture_pk,
+               intent_set.venture_intent_set_pk,
+               intent_set.structured_intent_json,
+               offer_embedding.embedding AS offer_embedding,
+               want_embedding.embedding AS want_embedding,
+               offer_embedding.model_version,
+               offer_intent.preprocessing_version
+        FROM social.sci_member_state state
+        JOIN nlp.venture_intent_set intent_set
+          ON intent_set.venture_intent_set_pk = state.primary_intent_set_pk
+         AND intent_set.venture_pk = state.primary_venture_pk
+         AND intent_set.owner_member_id = state.owner_member_id
+         AND intent_set.status = 'ACTIVE'
+        JOIN nlp.nlp_intent offer_intent
+          ON offer_intent.venture_intent_set_pk = intent_set.venture_intent_set_pk
+         AND offer_intent.intent_type = 'OFFER'
+         AND offer_intent.status = 'MATCH_READY'
+        JOIN nlp.nlp_embedding offer_embedding
+          ON offer_embedding.intent_id = offer_intent.intent_id
+         AND offer_embedding.status = 'ACTIVE'
+         AND offer_embedding.normalized_hash = offer_intent.normalized_hash
+        JOIN nlp.nlp_intent want_intent
+          ON want_intent.venture_intent_set_pk = intent_set.venture_intent_set_pk
+         AND want_intent.intent_type = 'WANT'
+         AND want_intent.status = 'MATCH_READY'
+         AND want_intent.preprocessing_version = offer_intent.preprocessing_version
+        JOIN nlp.nlp_embedding want_embedding
+          ON want_embedding.intent_id = want_intent.intent_id
+         AND want_embedding.status = 'ACTIVE'
+         AND want_embedding.normalized_hash = want_intent.normalized_hash
+         AND want_embedding.model_version = offer_embedding.model_version
+        JOIN nlp.nlp_model_version model
+          ON model.model_version = offer_embedding.model_version
+         AND model.status = 'ACTIVE'
+         AND model.dimensions = 1536
+         AND model.preprocessing_version = offer_intent.preprocessing_version
+        WHERE state.owner_member_id = p_owner_member_id
+          AND state.primary_venture_pk IS NOT NULL
+          AND state.primary_intent_set_pk IS NOT NULL
+        LIMIT 1
+    ), eligible_links AS MATERIALIZED (
+        SELECT link.contact_link_pk, link.link_id, link.contact_member_id, link.lifecycle_state
+        FROM social.contact_link link
+        JOIN social.contact_record record ON record.contact_record_pk = link.contact_record_pk
+        CROSS JOIN owner_scope
+        WHERE link.owner_member_id = p_owner_member_id
+          AND link.lifecycle_state IN ('ESTIMATED','INVITED','JOINED','REQUEST_PENDING','CONNECTED')
+          AND record.status = 'ACTIVE'
+          AND (link.lifecycle_state = 'CONNECTED' OR record.expires_at IS NULL OR record.expires_at > CURRENT_TIMESTAMP)
+          AND link.contact_link_pk > p_after_link_pk
+          AND NOT EXISTS (
+              SELECT 1 FROM social.member_block block
+              WHERE block.removed_at IS NULL
+                AND link.contact_member_id IS NOT NULL
+                AND ((block.blocker_member_id = p_owner_member_id AND block.blocked_member_id = link.contact_member_id)
+                  OR (block.blocker_member_id = link.contact_member_id AND block.blocked_member_id = p_owner_member_id))
+          )
+        ORDER BY link.contact_link_pk
+        LIMIT p_max_rows
+    )
+    SELECT link.contact_link_pk, link.link_id, link.contact_member_id, link.lifecycle_state,
+           owner.venture_pk, owner.venture_intent_set_pk, real_contact.contact_intent_set_pk,
+           owner.structured_intent_json, COALESCE(real_contact.structured_intent_json, estimated.structured_profile_json),
+           COALESCE(real_contact.forward_distance, estimated.forward_distance), real_contact.reverse_distance,
+           real_contact.contact_intent_set_pk IS NULL,
+           real_contact.intent_updated_at,
+           owner.model_version, owner.preprocessing_version
+    FROM eligible_links link
+    CROSS JOIN owner_scope owner
+    LEFT JOIN LATERAL (
+        SELECT contact_set.venture_intent_set_pk AS contact_intent_set_pk,
+               contact_set.structured_intent_json,
+               contact_set.updated_at AS intent_updated_at,
+               (owner.want_embedding OPERATOR(public.<=>) contact_offer_embedding.embedding)::double precision AS forward_distance,
+               (owner.offer_embedding OPERATOR(public.<=>) contact_want_embedding.embedding)::double precision AS reverse_distance
+        FROM social.sci_member_state contact_state
+        JOIN nlp.venture_intent_set contact_set
+          ON contact_set.venture_intent_set_pk = contact_state.primary_intent_set_pk
+         AND contact_set.venture_pk = contact_state.primary_venture_pk
+         AND contact_set.owner_member_id = contact_state.owner_member_id
+         AND contact_set.status = 'ACTIVE'
+        JOIN nlp.nlp_intent contact_offer
+          ON contact_offer.venture_intent_set_pk = contact_set.venture_intent_set_pk
+         AND contact_offer.intent_type = 'OFFER'
+         AND contact_offer.status = 'MATCH_READY'
+         AND contact_offer.preprocessing_version = owner.preprocessing_version
+        JOIN nlp.nlp_embedding contact_offer_embedding
+          ON contact_offer_embedding.intent_id = contact_offer.intent_id
+         AND contact_offer_embedding.model_version = owner.model_version
+         AND contact_offer_embedding.normalized_hash = contact_offer.normalized_hash
+         AND contact_offer_embedding.status = 'ACTIVE'
+        JOIN nlp.nlp_intent contact_want
+          ON contact_want.venture_intent_set_pk = contact_set.venture_intent_set_pk
+         AND contact_want.intent_type = 'WANT'
+         AND contact_want.status = 'MATCH_READY'
+         AND contact_want.preprocessing_version = owner.preprocessing_version
+        JOIN nlp.nlp_embedding contact_want_embedding
+          ON contact_want_embedding.intent_id = contact_want.intent_id
+         AND contact_want_embedding.model_version = owner.model_version
+         AND contact_want_embedding.normalized_hash = contact_want.normalized_hash
+         AND contact_want_embedding.status = 'ACTIVE'
+        WHERE contact_state.owner_member_id = link.contact_member_id
+        LIMIT 1
+    ) real_contact ON link.contact_member_id IS NOT NULL
+    LEFT JOIN LATERAL (
+        SELECT embedding.structured_profile_json,
+               (owner.want_embedding OPERATOR(public.<=>) embedding.embedding)::double precision AS forward_distance
+        FROM nlp.sci_estimated_contact_embedding embedding
+        WHERE embedding.contact_link_pk = link.contact_link_pk
+          AND embedding.model_version = owner.model_version
+          AND embedding.preprocessing_version = owner.preprocessing_version
+          AND embedding.status = 'ACTIVE'
+          AND (link.contact_member_id IS NULL OR EXISTS (
+              SELECT 1 FROM social.sci_visible_profile_link visible
+              WHERE visible.contact_link_pk=link.contact_link_pk))
+        ORDER BY embedding.updated_at DESC, embedding.sci_estimated_contact_embedding_pk DESC
+        LIMIT 1
+    ) estimated ON real_contact.contact_intent_set_pk IS NULL
+    ORDER BY link.contact_link_pk;
+END;
+$function$;
+
+CREATE OR REPLACE VIEW social.sci_membership_drift AS
+WITH expected AS (
+    SELECT p.contact_link_pk,p.owner_member_id,p.is_estimated,p.counts_in_sci,
+           a.contact_link_pk IS NOT NULL AND p.band='NETWORK'
+             AND (NOT p.is_estimated OR coalesce(p.match_score>=30,false)) AS qualifies,
+           CASE WHEN p.primary_venture_pk IS DISTINCT FROM s.primary_venture_pk
+                     AND s.projection_status='READY' THEN 'CONTEXT_CHANGED'
+                WHEN p.is_estimated AND l.contact_member_id IS NOT NULL AND v.contact_link_pk IS NULL
+                     THEN 'PROFILE_HIDDEN' END AS exclusion
+    FROM social.sci_contact_projection p
+    JOIN social.contact_link l ON l.contact_link_pk=p.contact_link_pk
+    JOIN social.sci_member_state s ON s.owner_member_id=p.owner_member_id
+    LEFT JOIN social.sci_active_connection a ON a.contact_link_pk=p.contact_link_pk
+    LEFT JOIN social.sci_visible_profile_link v ON v.contact_link_pk=p.contact_link_pk AND p.is_estimated
+    WHERE p.projection_state='ACTIVE'
+)
+SELECT contact_link_pk,owner_member_id,qualifies AND exclusion IS NULL AS eligible,is_estimated,exclusion
+FROM expected WHERE exclusion IS NOT NULL OR counts_in_sci IS DISTINCT FROM qualifies;
+
+CREATE OR REPLACE VIEW social.sci_estimate_drift AS
+SELECT contact_link_pk,owner_member_id,eligible FROM social.sci_membership_drift WHERE is_estimated;
+GRANT SELECT ON social.sci_active_connection,social.sci_visible_profile_link,
+    social.sci_membership_drift,social.sci_estimate_drift TO olga_dml_writer;
+
+CREATE OR REPLACE VIEW social.sci_summary_drift AS
+SELECT s.owner_member_id
+FROM social.sci_member_state s
+LEFT JOIN social.sci_summary_projection t ON t.owner_member_id=s.owner_member_id
+LEFT JOIN social.sci_contact_projection p ON p.owner_member_id=s.owner_member_id AND p.projection_state='ACTIVE'
+GROUP BY s.owner_member_id,t.owner_member_id,t.sci_count,t.potential_count,t.waitlist_count,
+         t.repository_count,t.total_contact_count,t.core_count
+HAVING (t.owner_member_id IS NOT NULL OR count(p.contact_link_pk)>0)
+   AND (t.sci_count,t.potential_count,t.waitlist_count,t.repository_count,t.total_contact_count,t.core_count)
+       IS DISTINCT FROM
+       (count(*) FILTER (WHERE p.counts_in_sci),
+        count(*) FILTER (WHERE p.band='NETWORK' AND NOT p.counts_in_sci),
+        count(*) FILTER (WHERE p.band='WAITLIST'),count(*) FILTER (WHERE p.band='REPOSITORY'),
+        count(p.contact_link_pk),count(*) FILTER (WHERE p.layer_ordinal=1));
+GRANT SELECT ON social.sci_summary_drift TO olga_dml_writer;
+
+-- Lock a summary before taking the count snapshot. An empty owner after a
+-- cascading delete still needs a zero summary. Never restore a deleted owner.
+CREATE OR REPLACE FUNCTION social.refresh_sci_totals(owners varchar[])
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $body$
+BEGIN
+    IF owners IS NULL THEN RETURN; END IF;
+    PERFORM 1 FROM social.sci_summary_projection WHERE owner_member_id=ANY(owners)
+        ORDER BY owner_member_id FOR UPDATE;
+    INSERT INTO social.sci_summary_projection(summary_id,owner_member_id,sci_count,potential_count,
+        waitlist_count,repository_count,total_contact_count,core_count,projection_version,projection_status,as_of)
+    SELECT 'scs_'||md5(s.owner_member_id),s.owner_member_id,
+           count(*) FILTER (WHERE p.counts_in_sci),
+           count(*) FILTER (WHERE p.band='NETWORK' AND NOT p.counts_in_sci),
+           count(*) FILTER (WHERE p.band='WAITLIST'),count(*) FILTER (WHERE p.band='REPOSITORY'),
+           count(p.contact_link_pk),count(*) FILTER (WHERE p.layer_ordinal=1),coalesce(max(p.projection_version),s.current_projection_version),
+           coalesce(s.projection_status,'RECALCULATING'),clock_timestamp()
+    FROM social.sci_member_state s
+    LEFT JOIN social.sci_contact_projection p ON p.owner_member_id=s.owner_member_id AND p.projection_state='ACTIVE'
+    WHERE s.owner_member_id=ANY(owners)
+    GROUP BY s.owner_member_id,s.projection_status,s.current_projection_version
+    ON CONFLICT (owner_member_id) DO UPDATE SET
+        sci_count=EXCLUDED.sci_count,potential_count=EXCLUDED.potential_count,
+        waitlist_count=EXCLUDED.waitlist_count,repository_count=EXCLUDED.repository_count,
+        total_contact_count=EXCLUDED.total_contact_count,core_count=EXCLUDED.core_count,
+        as_of=EXCLUDED.as_of,updated_at=clock_timestamp();
+END;
+$body$;
+REVOKE ALL ON FUNCTION social.refresh_sci_totals(varchar[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION social.refresh_sci_totals(varchar[]) TO olga_dml_writer;
+
+CREATE OR REPLACE FUNCTION social.refresh_deleted_sci_contacts()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $body$
+BEGIN
+    PERFORM social.refresh_sci_totals(array_agg(DISTINCT owner_member_id))
+    FROM removed_contacts WHERE projection_state='ACTIVE';
+    RETURN NULL;
+END;
+$body$;
+REVOKE ALL ON FUNCTION social.refresh_deleted_sci_contacts() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER refresh_deleted_sci_contacts
+AFTER DELETE ON social.sci_contact_projection
+REFERENCING OLD TABLE AS removed_contacts
+FOR EACH STATEMENT EXECUTE FUNCTION social.refresh_deleted_sci_contacts();
+
+CREATE OR REPLACE FUNCTION social.reconcile_sci_membership(p_owner varchar DEFAULT NULL)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog AS $body$
+DECLARE
+    owners varchar[];
+BEGIN
+    -- Serialize with the publisher before reading the rows to reconcile.
+    SELECT array_agg(owner_member_id) INTO owners FROM (
+        SELECT s.owner_member_id FROM social.sci_member_state s
+        WHERE (p_owner IS NULL OR s.owner_member_id=p_owner)
+          AND (EXISTS (SELECT 1 FROM social.sci_membership_drift d WHERE d.owner_member_id=s.owner_member_id)
+            OR EXISTS (SELECT 1 FROM social.sci_summary_drift t WHERE t.owner_member_id=s.owner_member_id))
+        ORDER BY s.owner_member_id FOR UPDATE OF s
+    ) locked;
+    IF owners IS NULL THEN RETURN; END IF;
+    UPDATE social.sci_contact_projection p
+        SET counts_in_sci=d.eligible, counts_in_potential=false,
+            projection_state=CASE WHEN d.exclusion IS NOT NULL THEN 'FROZEN' ELSE 'ACTIVE' END,
+            frozen_at=CASE WHEN d.exclusion IS NOT NULL THEN clock_timestamp() END,
+            freeze_reason=d.exclusion,
+            lifecycle_state=CASE WHEN d.eligible THEN 'CONNECTED' ELSE p.lifecycle_state END,
+            layer_code=CASE WHEN d.eligible AND p.outcome_points>0 AND r.projection_status='ACTIVE' THEN r.layer_code END,
+            layer_ordinal=CASE WHEN d.eligible AND p.outcome_points>0 AND r.projection_status='ACTIVE' THEN r.layer_ordinal END,
+            updated_at=clock_timestamp(), as_of=clock_timestamp()
+        FROM social.sci_membership_drift d
+        LEFT JOIN social.sci_relationship_projection r ON r.owner_member_id=d.owner_member_id
+            AND r.contact_link_pk=d.contact_link_pk
+        WHERE p.owner_member_id=ANY(owners) AND p.owner_member_id=d.owner_member_id AND p.contact_link_pk=d.contact_link_pk
+          AND p.projection_state='ACTIVE'
+          AND (d.exclusion IS NOT NULL OR p.counts_in_sci IS DISTINCT FROM d.eligible);
+
+    PERFORM social.refresh_sci_totals(owners);
+END;
+$body$;
+REVOKE ALL ON FUNCTION social.reconcile_sci_membership(varchar) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION social.reconcile_sci_membership(varchar) TO olga_dml_writer;
+-- Invalidate estimates when access is revoked, even without a new scoring job.
+CREATE OR REPLACE FUNCTION social.invalidate_sci_profile()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $body$
+DECLARE
+    affected varchar;
+BEGIN
+    IF TG_OP='UPDATE' AND OLD.profile_status=NEW.profile_status AND OLD.visibility=NEW.visibility THEN
+        RETURN NULL;
+    END IF;
+    FOR affected IN
+        SELECT DISTINCT l.owner_member_id FROM social.contact_link l
+        JOIN social.sci_contact_projection p ON p.contact_link_pk=l.contact_link_pk
+        WHERE l.contact_member_id=OLD.member_id AND p.is_estimated AND p.projection_state='ACTIVE'
+        ORDER BY l.owner_member_id
+    LOOP
+        PERFORM social.reconcile_sci_membership(affected);
+    END LOOP;
+    RETURN NULL;
+END;
+$body$;
+REVOKE ALL ON FUNCTION social.invalidate_sci_profile() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER invalidate_sci_profile
+AFTER UPDATE OF profile_status,visibility OR DELETE ON core.member_profile
+FOR EACH ROW EXECUTE FUNCTION social.invalidate_sci_profile();
+
+-- Keep the entry point used by earlier Phase 2 maintenance workers.
+CREATE OR REPLACE FUNCTION social.reconcile_sci_estimates()
+RETURNS void LANGUAGE sql SET search_path=pg_catalog AS $body$
+    SELECT social.reconcile_sci_membership(NULL::varchar);
+$body$;
+REVOKE ALL ON FUNCTION social.reconcile_sci_estimates() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION social.reconcile_sci_estimates() TO olga_dml_writer;
+SELECT social.reconcile_sci_membership();
+
+UPDATE social.sci_product_config
+SET config_json=jsonb_set(config_json,'{sci_definition}','"CONNECTED_NETWORK_INCLUDING_ESTIMATES_AT_LEAST_30"'),
+    updated_at=clock_timestamp()
+WHERE product_config_id='SCI_PRODUCT_V1' AND config_json->>'sci_definition'='CONNECTED_PRIMARY_INTENT_MATCH_AT_LEAST_30';
+
+-- Only aggregate health is visible to the NLP worker.
+CREATE OR REPLACE VIEW nlp.sci_publication_health AS
+SELECT count(*)::int AS awaiting_publication,
+       count(*) FILTER (WHERE j.updated_at < CURRENT_TIMESTAMP - interval '10 minutes')::int AS overdue,
+       (SELECT count(*)::int FROM social.sci_member_state
+        WHERE projection_status='RECALCULATING'
+          AND projection_started_at < CURRENT_TIMESTAMP - interval '10 minutes') AS stalled,
+       (SELECT count(*) FROM social.sci_estimate_drift) AS estimate_mismatches,
+       (SELECT count(*) FROM social.sci_membership_drift)
+         + (SELECT count(*) FROM social.sci_summary_drift) AS membership_mismatches
+FROM nlp.sci_scoring_job j
+JOIN social.sci_member_state s ON s.owner_member_id=j.owner_member_id
+    AND s.current_projection_version=j.projection_version AND s.primary_venture_pk=j.venture_pk
+WHERE j.status='SUCCEEDED' AND j.scored_count IS NOT NULL AND j.published_at IS NULL
+  AND (s.published_job_pk IS NULL OR j.sci_scoring_job_pk > s.published_job_pk);
+GRANT SELECT ON nlp.sci_publication_health TO olga_nlp_worker, olga_dml_writer;
+
+DO $verify$
+BEGIN
+    IF NOT has_column_privilege('olga_nlp_worker','nlp.sci_scoring_job','lease_id','UPDATE')
+       OR NOT has_column_privilege('olga_nlp_worker','nlp.sci_scoring_job','processed_count','UPDATE')
+       OR NOT has_table_privilege('olga_nlp_worker','nlp.sci_scoring_job','SELECT')
+       OR NOT has_table_privilege('olga_nlp_worker','nlp.sci_profile_embedding_inputs','SELECT')
+       OR NOT has_table_privilege('olga_nlp_worker','ops.outbox_event','INSERT')
+       OR NOT has_column_privilege('olga_dml_writer','social.sci_member_state','published_job_pk','UPDATE')
+       OR NOT has_column_privilege('olga_dml_writer','nlp.sci_scoring_job','published_at','UPDATE')
+       OR NOT has_table_privilege('olga_dml_writer','nlp.sci_link_score_history','SELECT') THEN
+        RAISE EXCEPTION 'SCI publication role permissions are incomplete';
+    END IF;
+END;
+$verify$;
+
+-- ======================== GO LIVE ========================
+
+-- Visibility is opt-in. Expiring intent text alone never grants presence.
+CREATE TABLE IF NOT EXISTS core.live_preference (
+    member_id varchar(64) PRIMARY KEY REFERENCES iam.member(member_id) ON DELETE CASCADE,
+    paused boolean NOT NULL DEFAULT false,
+    commit_from varchar(16) NOT NULL DEFAULT 'fits' CHECK (commit_from IN ('fits','above70','sci')),
+    general_until timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    row_version bigint NOT NULL DEFAULT 1,
+    CHECK (NOT paused OR general_until IS NULL)
+);
+CREATE OR REPLACE TRIGGER set_row_version BEFORE UPDATE ON core.live_preference
+FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+GRANT SELECT, INSERT, UPDATE, DELETE ON core.live_preference TO olga_dml_writer;
+
+-- Preserve only already active sharing, never short-lived onboarding drafts.
+-- ON CONFLICT prevents rerunning the migration from restoring stopped members.
+INSERT INTO core.live_preference(member_id,general_until)
+SELECT w.member_id,max(w.expires_at)
+FROM nlp.nlp_intent w JOIN iam.member m ON m.member_id=w.member_id
+WHERE w.context_id='GENERAL' AND w.intent_type='WANT' AND w.status='MATCH_READY'
+  AND w.expires_at>CURRENT_TIMESTAMP+interval '2 minutes' AND m.status='ACTIVE'
+  AND m.deleted_at IS NULL AND EXISTS (
+    SELECT 1 FROM nlp.nlp_intent o WHERE o.member_id=w.member_id AND o.context_id='GENERAL'
+    AND o.intent_type='OFFER' AND o.status='MATCH_READY' AND o.expires_at>CURRENT_TIMESTAMP)
+GROUP BY w.member_id ON CONFLICT (member_id) DO NOTHING;
+
+CREATE INDEX IF NOT EXISTS ix_outbox_request_recovery ON ops.outbox_event(occurred_at DESC)
+WHERE exhausted_at IS NOT NULL AND event_type='ConnectionRequestCreated.v1';
+
+CREATE OR REPLACE VIEW nlp.vw_member_context_eligibility
+AS
+WITH latest_consent AS MATERIALIZED (
+    SELECT DISTINCT ON (mc.member_id, cp.purpose_code)
+           mc.member_consent_id, mc.member_id, cp.purpose_code, mc.decision, mc.withdrawn_at
+    FROM consent.member_consent mc
+    JOIN consent.consent_policy cp ON cp.policy_id = mc.policy_id
+    WHERE cp.effective_from <= CURRENT_TIMESTAMP AND cp.retired_at IS NULL
+    ORDER BY mc.member_id, cp.purpose_code, mc.captured_at DESC, mc.member_consent_id DESC
+), granted_consent AS (
+    SELECT member_id, purpose_code
+    FROM latest_consent
+    WHERE decision = 'GRANTED' AND withdrawn_at IS NULL
+), active_event_policy AS (
+    SELECT p.*
+    FROM event.event_matching_policy p
+    WHERE p.status = 'ACTIVE' AND p.effective_from <= CURRENT_TIMESTAMP
+      AND (p.effective_to IS NULL OR p.effective_to > CURRENT_TIMESTAMP)
+), valid_live_session AS MATERIALIZED (
+    SELECT ls.live_session_id, ls.event_id, ls.member_id, ls.active_until
+    FROM event.live_mode_session ls
+    JOIN latest_consent lc
+      ON lc.member_consent_id = ls.consent_record_id
+     AND lc.member_id = ls.member_id
+     AND lc.purpose_code = 'LIVE_MODE'
+     AND lc.decision = 'GRANTED'
+     AND lc.withdrawn_at IS NULL
+    WHERE ls.status = 'ACTIVE'
+      AND ls.active_until > CURRENT_TIMESTAMP
+)
+SELECT m.member_id, CAST('GENERAL' AS varchar(64)) AS context_id,
+       COALESCE(NOT pref.paused AND pref.general_until > CURRENT_TIMESTAMP AND EXISTS (
+           SELECT 1 FROM nlp.nlp_intent w
+           WHERE w.member_id=m.member_id AND w.context_id='GENERAL' AND w.intent_type='WANT'
+             AND w.status='MATCH_READY' AND w.expires_at>CURRENT_TIMESTAMP
+       ), false) AS is_live,
+       (CASE WHEN m.status = 'ACTIVE' AND p.profile_status = 'ACTIVE' AND p.visibility <> 'HIDDEN' THEN true ELSE false END) AS is_visible,
+       EXISTS (SELECT 1 FROM granted_consent gc WHERE gc.member_id = m.member_id AND gc.purpose_code IN ('MATCH','MATCHING')) AS has_consent,
+       (CASE WHEN m.status = 'SUSPENDED' OR m.suspended_at IS NOT NULL THEN true ELSE false END) AS is_suspended,
+       (CASE WHEN m.status = 'DELETED' OR m.deleted_at IS NOT NULL THEN true ELSE false END) AS is_deleted,
+       m.community_id
+FROM iam.member m
+JOIN core.member_profile p ON p.member_id = m.member_id
+LEFT JOIN core.live_preference pref ON pref.member_id=m.member_id
+UNION ALL
+SELECT m.member_id, e.event_id,
+       (CASE WHEN (ep.live_mode_required IS FALSE OR ls.live_session_id IS NOT NULL)
+                   AND (ep.proximity_mode <> 'COARSE_CELL' OR EXISTS (
+                       SELECT 1 FROM event.event_presence pr
+                       WHERE pr.live_session_id = ls.live_session_id
+                         AND pr.observed_at >= CURRENT_TIMESTAMP - make_interval(mins => ep.max_presence_age_minutes)
+                         AND pr.expires_at > CURRENT_TIMESTAMP
+                   )) THEN true ELSE false END) AS is_live,
+       (CASE WHEN m.status = 'ACTIVE' AND p.profile_status = 'ACTIVE' AND p.visibility <> 'HIDDEN' THEN true ELSE false END) AS is_visible,
+       EXISTS (SELECT 1 FROM granted_consent gc WHERE gc.member_id = m.member_id AND gc.purpose_code IN ('MATCH','MATCHING')) AS has_consent,
+       (CASE WHEN m.status = 'SUSPENDED' OR m.suspended_at IS NOT NULL THEN true ELSE false END) AS is_suspended,
+       (CASE WHEN m.status = 'DELETED' OR m.deleted_at IS NOT NULL THEN true ELSE false END) AS is_deleted,
+       m.community_id
+FROM event.event e
+JOIN active_event_policy ep ON ep.event_id = e.event_id
+JOIN event.event_registration er ON er.event_id = e.event_id
+JOIN iam.member m ON m.member_id = er.member_id AND m.community_id = e.community_id
+JOIN core.member_profile p ON p.member_id = m.member_id
+LEFT JOIN core.live_preference pref ON pref.member_id=m.member_id
+LEFT JOIN valid_live_session ls ON ls.event_id = e.event_id AND ls.member_id = m.member_id
+WHERE e.status = 'ACTIVE' AND e.live_mode_enabled AND NOT COALESCE(pref.paused,false)
+  AND CURRENT_TIMESTAMP >= e.starts_at AND CURRENT_TIMESTAMP < e.ends_at
+  AND (ep.registration_required IS FALSE OR er.status IN ('REGISTERED','CHECKED_IN'))
+  AND (ep.check_in_required IS FALSE OR er.status = 'CHECKED_IN');
+
+-- ======================== LIVE RELIABILITY ========================
+-- Serialize legacy writes with installation of the trigger. Only the first
+-- upgrade may infer grants from WANTs. A rerun must ignore newer private saves.
+LOCK TABLE nlp.nlp_intent IN SHARE ROW EXCLUSIVE MODE;
+DO $upgrade$
+DECLARE
+    first_upgrade boolean := NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema='core' AND table_name='live_preference' AND column_name='general_share_id');
+BEGIN
+    ALTER TABLE core.live_preference
+        ADD COLUMN IF NOT EXISTS general_share_id varchar(64),
+        ADD COLUMN IF NOT EXISTS privacy_initialized boolean NOT NULL DEFAULT false;
+    IF first_upgrade THEN
+        -- Legacy stops between 028 and 029 only inactivated the WANT.
+        -- Reconcile untouched 028 grants before assigning any share IDs.
+        WITH latest AS (
+            SELECT DISTINCT ON (w.member_id) w.member_id,w.status,w.expires_at,w.updated_at
+            FROM nlp.nlp_intent w JOIN iam.member m ON m.member_id=w.member_id
+            WHERE w.context_id='GENERAL' AND w.intent_type='WANT'
+              AND m.status='ACTIVE' AND m.deleted_at IS NULL
+            ORDER BY w.member_id,w.updated_at DESC,w.intent_id DESC
+        ), eligible AS (
+            SELECT * FROM latest WHERE status IN ('MATCH_READY','PROCESSING')
+              AND expires_at>CURRENT_TIMESTAMP+interval '2 minutes'
+        ), reconcile AS (
+            SELECT p.member_id,
+                   CASE WHEN w.member_id IS NULL OR w.status IN ('INACTIVE','FAILED') OR w.expires_at<=CURRENT_TIMESTAMP
+                             OR (w.updated_at>p.updated_at AND w.expires_at<p.general_until
+                                 AND w.expires_at<=w.updated_at+interval '2 minutes')
+                        THEN NULL
+                        WHEN p.general_until<=CURRENT_TIMESTAMP AND w.updated_at>p.updated_at
+                             AND w.status IN ('MATCH_READY','PROCESSING') AND w.expires_at>CURRENT_TIMESTAMP+interval '2 minutes'
+                        THEN w.expires_at
+                        ELSE LEAST(p.general_until,w.expires_at)
+                   END AS until_at
+            FROM core.live_preference p LEFT JOIN latest w ON w.member_id=p.member_id
+            WHERE p.general_until IS NOT NULL AND p.row_version=1
+              AND p.general_share_id IS NULL AND NOT p.privacy_initialized
+              AND NOT p.paused AND p.commit_from='fits'
+        ), refreshed AS (
+            UPDATE core.live_preference p
+            SET general_until=r.until_at,updated_at=CURRENT_TIMESTAMP
+            FROM reconcile r
+            WHERE p.member_id=r.member_id AND p.general_until IS DISTINCT FROM r.until_at
+            RETURNING p.member_id
+        )
+        INSERT INTO core.live_preference(member_id,general_until)
+        SELECT w.member_id,w.expires_at FROM eligible w
+        WHERE NOT EXISTS (SELECT 1 FROM core.live_preference p WHERE p.member_id=w.member_id)
+        ON CONFLICT (member_id) DO NOTHING;
+    END IF;
+END;
+$upgrade$;
+
+-- Preserve restrictive choices even if an earlier API revision already wrote them.
+UPDATE core.live_preference SET privacy_initialized=true
+WHERE NOT privacy_initialized AND (paused OR commit_from <> 'fits');
+
+-- Persist the actual request selected when an invitation reuses an open pair.
+ALTER TABLE social.invitation ADD COLUMN IF NOT EXISTS resolved_request_id varchar(64);
+
+ALTER TABLE social.connection_request
+    ADD COLUMN IF NOT EXISTS creation_hash varchar(64),
+    ADD COLUMN IF NOT EXISTS nearby_id varchar(64);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_connection_request_sender_nearby
+    ON social.connection_request(sender_member_id,nearby_id) WHERE nearby_id IS NOT NULL;
+
+-- Old clients save a long-lived WANT without a separate publish call.
+-- Only a client write can start sharing. An embedding completion cannot restart it.
+CREATE OR REPLACE FUNCTION core.sync_legacy_general_sharing()
+RETURNS trigger LANGUAGE plpgsql AS $legacy$
+BEGIN
+    IF NEW.context_id <> 'GENERAL' OR NEW.intent_type <> 'WANT'
+       OR current_setting('olga.explicit_sharing',true) = 'on' THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.status = 'INACTIVE' THEN
+        UPDATE core.live_preference SET general_until=NULL, general_share_id=NULL, updated_at=CURRENT_TIMESTAMP
+        WHERE member_id=NEW.member_id AND general_until IS NOT NULL;
+    ELSIF NEW.status = 'PROCESSING' AND NEW.expires_at > CURRENT_TIMESTAMP + interval '2 minutes' THEN
+        INSERT INTO core.live_preference AS p(member_id,general_until,general_share_id)
+        VALUES (NEW.member_id,NEW.expires_at,gen_random_uuid()::text)
+        ON CONFLICT (member_id) DO UPDATE
+            SET general_until=EXCLUDED.general_until, general_share_id=EXCLUDED.general_share_id, updated_at=CURRENT_TIMESTAMP
+            WHERE NOT p.paused AND p.general_until IS DISTINCT FROM EXCLUDED.general_until;
+    END IF;
+    RETURN NEW;
+END;
+$legacy$;
+CREATE OR REPLACE TRIGGER sync_legacy_general_sharing
+AFTER INSERT OR UPDATE OF status,expires_at ON nlp.nlp_intent
+FOR EACH ROW EXECUTE FUNCTION core.sync_legacy_general_sharing();
+
+UPDATE core.live_preference SET general_share_id=gen_random_uuid()::text
+WHERE general_until>CURRENT_TIMESTAMP AND general_share_id IS NULL;
+
+CREATE INDEX IF NOT EXISTS ix_request_push_recovery
+    ON notification.notification(resource_id,member_id)
+    WHERE purpose_code='CONNECTION_REQUEST' AND channel='PUSH';
+
+-- ======================== SCI AND NEARBY RELIABILITY ========================
+-- Required after every 029 revision. The guard skips only the legacy repair.
+-- The SCI indexes and reconciliation function below always install.
+-- Older installations have no invitation request mapping. Upgrade only those.
+DO $compat$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+               WHERE table_schema='social' AND table_name='invitation' AND column_name='resolved_request_id') THEN
+        RETURN;
+    END IF;
+    -- Earlier 029 populated general_share_id even for an 028 grant stopped by a
+    -- legacy NLP client. Only shorten or clear those untouched defaults. Never
+    -- create, extend or reissue a grant. Keep the ID on a shortened live grant.
+    LOCK TABLE nlp.nlp_intent IN SHARE ROW EXCLUSIVE MODE;
+    WITH legacy AS (
+        SELECT member_id,general_until,updated_at,row_version
+        FROM core.live_preference
+        WHERE general_until>CURRENT_TIMESTAMP AND row_version<=2
+          AND NOT paused AND NOT privacy_initialized AND commit_from='fits'
+    ), latest AS (
+        SELECT DISTINCT ON (w.member_id) w.member_id,w.status,w.expires_at,w.updated_at
+        FROM nlp.nlp_intent w JOIN legacy p ON p.member_id=w.member_id
+        WHERE w.context_id='GENERAL' AND w.intent_type='WANT'
+        ORDER BY w.member_id,w.updated_at DESC,w.intent_id DESC
+    ), corrected AS (
+        SELECT p.member_id,p.row_version,
+               CASE WHEN w.member_id IS NULL OR w.status IN ('INACTIVE','FAILED') OR w.expires_at<=CURRENT_TIMESTAMP
+                         OR (w.updated_at>p.updated_at AND w.expires_at<p.general_until
+                             AND w.expires_at<=w.updated_at+interval '2 minutes')
+                    THEN NULL ELSE LEAST(p.general_until,w.expires_at) END AS until_at
+        FROM legacy p LEFT JOIN latest w ON w.member_id=p.member_id
+    )
+    UPDATE core.live_preference p
+    SET general_until=c.until_at,
+        general_share_id=CASE WHEN c.until_at IS NULL THEN NULL ELSE p.general_share_id END,
+        updated_at=CURRENT_TIMESTAMP
+    FROM corrected c
+    WHERE p.member_id=c.member_id AND p.row_version=c.row_version
+      AND p.general_until IS DISTINCT FROM c.until_at;
+
+    -- A reused open request may have a different ID from an invitation-derived
+    -- request. Existing accepted invitations retain their deterministic fallback.
+    ALTER TABLE social.invitation ADD COLUMN IF NOT EXISTS resolved_request_id varchar(64);
+END;
+$compat$;
+
+-- These changes apply to BOTH revisions of 029, including a fresh full setup.
+CREATE INDEX IF NOT EXISTS ix_sci_pending_contact
+    ON social.contact_link(contact_link_pk) WHERE lifecycle_state='REQUEST_PENDING';
+CREATE INDEX IF NOT EXISTS ix_sci_pending_pair_expiry
+    ON social.connection_request(sender_member_id,recipient_member_id,expires_at)
+    WHERE status IN ('PENDING','DECLINED');
+
+-- Never reveal a decline to the sender before the advertised expiry.
+-- A newer, still-open request for the same pair also protects the pending state.
+CREATE OR REPLACE FUNCTION social.reconcile_pending_invitations(p_limit integer)
+RETURNS integer LANGUAGE sql SECURITY INVOKER AS $reconcile$
+    WITH candidates AS (
+        SELECT l.contact_link_pk
+        FROM social.contact_link l
+        WHERE l.lifecycle_state='REQUEST_PENDING' AND l.contact_member_id IS NOT NULL
+          AND l.connection_id IS NULL AND l.history_frozen_at IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM social.connection_request r
+              WHERE r.sender_member_id=l.contact_member_id AND r.recipient_member_id=l.owner_member_id
+                AND r.status IN ('PENDING','DECLINED') AND r.expires_at>CURRENT_TIMESTAMP)
+          AND NOT EXISTS (
+              SELECT 1 FROM social.connection c
+              WHERE c.member_low_id=LEAST(l.owner_member_id,l.contact_member_id)
+                AND c.member_high_id=GREATEST(l.owner_member_id,l.contact_member_id) AND c.status='ACTIVE')
+        ORDER BY l.contact_link_pk
+        LIMIT GREATEST(1,LEAST(COALESCE(p_limit,250),1000))
+        FOR UPDATE OF l SKIP LOCKED
+    ), changed AS (
+        UPDATE social.contact_link l
+        SET lifecycle_state='JOINED',last_transition_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+        FROM candidates c
+        WHERE l.contact_link_pk=c.contact_link_pk AND l.lifecycle_state='REQUEST_PENDING'
+        RETURNING l.contact_link_pk,l.owner_member_id
+    ), projected AS (
+        UPDATE social.sci_contact_projection p
+        SET lifecycle_state='JOINED',as_of=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+        FROM changed c
+        WHERE p.contact_link_pk=c.contact_link_pk AND p.owner_member_id=c.owner_member_id
+          AND p.projection_state='ACTIVE' AND p.lifecycle_state='REQUEST_PENDING'
+    )
+    SELECT count(*)::integer FROM changed;
+$reconcile$;
+REVOKE ALL ON FUNCTION social.reconcile_pending_invitations(integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION social.reconcile_pending_invitations(integer) TO olga_dml_writer;
+
+-- ======================== PRIMARY INTENT ========================
+-- Primary goals are independent of GENERAL and event visibility. Only the newest
+-- submitted revision can block an older published goal while it is processing.
+CREATE INDEX IF NOT EXISTS ix_venture_intent_owner_created
+    ON nlp.venture_intent_set(owner_member_id,created_at DESC,venture_intent_set_pk DESC)
+    WHERE status IN ('PROCESSING','ACTIVE','FAILED');
+
+CREATE OR REPLACE VIEW social.vw_primary_intent AS
+SELECT m.member_id, v.venture_id, r.intent_set_id, r.created_at AS submitted_at,
+       o.intent_id AS offer_id, w.intent_id AS want_id,
+       CASE
+         WHEN r.intent_set_id IS NULL OR r.previewed_at IS NULL OR r.tag_fingerprint IS NULL THEN 'MISSING'
+         WHEN r.status='FAILED' OR r.valid_until<=CURRENT_TIMESTAMP THEN 'FAILED'
+         WHEN r.status='PROCESSING' THEN CASE WHEN EXISTS (
+             SELECT 1 FROM nlp.nlp_processing_job j
+             WHERE j.intent_id IN (o.intent_id,w.intent_id) AND j.job_type='EMBED'
+               AND j.status='DEAD' AND j.created_at>=r.created_at
+               AND NOT EXISTS (SELECT 1 FROM nlp.nlp_processing_job newer
+                  WHERE newer.intent_id=j.intent_id AND newer.created_at>j.created_at)
+         ) OR r.created_at<CURRENT_TIMESTAMP-interval '30 minutes' THEN 'FAILED' ELSE 'PROCESSING' END
+         WHEN s.primary_intent_set_pk=r.venture_intent_set_pk AND s.primary_venture_pk=v.venture_pk
+           AND o.status='MATCH_READY' AND w.status='MATCH_READY'
+           AND o.expires_at>CURRENT_TIMESTAMP AND w.expires_at>CURRENT_TIMESTAMP
+           AND NOT o.contains_pii AND NOT w.contains_pii THEN 'READY'
+         ELSE 'FAILED' END AS intent_status
+FROM iam.member m
+LEFT JOIN social.sci_member_state s ON s.owner_member_id=m.member_id
+LEFT JOIN LATERAL (
+    SELECT i.* FROM nlp.venture_intent_set i
+    JOIN core.venture a ON a.venture_pk=i.venture_pk AND a.owner_member_id=i.owner_member_id AND a.status='ACTIVE'
+    WHERE i.owner_member_id=m.member_id AND i.status IN ('PROCESSING','ACTIVE','FAILED')
+      AND NOT EXISTS (SELECT 1 FROM nlp.venture_intent_set removed
+          WHERE removed.owner_member_id=m.member_id AND removed.status='EXPIRED' AND removed.raw_text='[deleted]'
+            AND removed.venture_intent_set_pk>i.venture_intent_set_pk)
+      AND (i.status<>'ACTIVE' OR i.venture_intent_set_pk=s.primary_intent_set_pk OR coalesce(s.current_projection_version,0)=0)
+    ORDER BY i.created_at DESC,i.venture_intent_set_pk DESC LIMIT 1
+) r ON true
+LEFT JOIN core.venture v ON v.venture_pk=r.venture_pk
+LEFT JOIN nlp.nlp_intent o ON o.venture_intent_set_pk=r.venture_intent_set_pk AND o.member_id=m.member_id AND o.intent_type='OFFER'
+LEFT JOIN nlp.nlp_intent w ON w.venture_intent_set_pk=r.venture_intent_set_pk AND w.member_id=m.member_id AND w.intent_type='WANT'
+WHERE m.status='ACTIVE' AND m.deleted_at IS NULL;
+
+-- One deterministic notification per outstanding setup or review, per channel.
+CREATE OR REPLACE VIEW notification.vw_intent_reminder AS
+SELECT a.member_id, a.purpose_code, c.channel,
+       'not_' || md5(a.member_id || ':' || a.purpose_code || ':' || c.channel || ':' || coalesce(a.intent_set_id,'initial')) AS notification_id
+FROM (
+    SELECT i.member_id,i.intent_set_id,
+           CASE WHEN i.intent_status='READY' THEN 'INTENT_REVIEW' ELSE 'INTENT_MISSING' END AS purpose_code
+    FROM social.vw_primary_intent i
+    JOIN core.member_profile p ON p.member_id=i.member_id AND p.profile_status='ACTIVE'
+    WHERE (i.intent_status IN ('MISSING','FAILED') AND p.created_at<=CURRENT_TIMESTAMP-interval '5 minutes')
+       OR (i.intent_status='READY' AND i.submitted_at<=CURRENT_TIMESTAMP-interval '90 days'
+           AND EXISTS (SELECT 1 FROM notification.notification_preference pref
+                       WHERE pref.member_id=i.member_id AND pref.purpose_code='INTENT_REVIEW' AND pref.push_enabled))
+) a CROSS JOIN (VALUES ('IN_APP'),('PUSH')) c(channel);
+
+GRANT SELECT ON social.vw_primary_intent,notification.vw_intent_reminder TO olga_dml_writer;
+
+INSERT INTO notification.notification_policy
+    (community_id,purpose_code,channel,policy_version,status,member_opt_out_allowed,quiet_hours_behavior,
+     dedupe_window_seconds,max_per_hour,max_per_day,max_per_week,rate_limit_bypass,max_attempts,
+     retry_schedule_seconds,ttl_minutes,effective_from)
+SELECT NULL,purpose,channel,1,'ACTIVE',true,CASE WHEN channel='PUSH' THEN 'DEFER' ELSE 'BYPASS' END,
+       300,1,1,2,false,3,'60,300,1800',CASE WHEN channel='IN_APP' THEN 129600 ELSE 1440 END,CURRENT_TIMESTAMP
+FROM (VALUES ('INTENT_MISSING'),('INTENT_REVIEW')) p(purpose)
+CROSS JOIN (VALUES ('IN_APP'),('PUSH')) c(channel)
+ON CONFLICT (community_id,purpose_code,channel,policy_version) DO NOTHING;
+
+-- Never duplicate a live lease, a scheduled retry or an unpublished completion.
+-- Exhausted retries require an explicit member action. Missing jobs recover automatically.
+CREATE OR REPLACE FUNCTION social.retry_initial_scoring(p_member varchar,p_automatic boolean)
+RETURNS boolean LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE
+    s social.sci_member_state%ROWTYPE;
+    previous bigint;
+    key_text text;
+    venture varchar(64);
+BEGIN
+    SELECT * INTO s FROM social.sci_member_state
+    WHERE owner_member_id=p_member AND projection_status IN ('RECALCULATING','FAILED')
+      AND current_projection_version>0 AND primary_intent_set_pk IS NOT NULL
+    FOR UPDATE;
+    IF NOT FOUND OR NOT EXISTS (SELECT 1 FROM social.vw_primary_intent
+        WHERE member_id=p_member AND intent_status='READY') THEN RETURN false; END IF;
+    SELECT max(j.sci_scoring_job_pk) INTO previous FROM nlp.sci_scoring_job j
+    WHERE j.owner_member_id=p_member AND j.projection_version=s.current_projection_version;
+    IF EXISTS (SELECT 1 FROM nlp.sci_scoring_job j WHERE j.owner_member_id=p_member
+        AND j.projection_version=s.current_projection_version AND j.status IN ('PENDING','FAILED','RUNNING','SUCCEEDED'))
+        THEN RETURN false; END IF;
+    IF previous IS NOT NULL AND p_automatic THEN
+        UPDATE social.sci_member_state SET projection_status='FAILED', projection_error_code='SCORING_EXHAUSTED',
+            updated_at=CURRENT_TIMESTAMP WHERE owner_member_id=p_member AND projection_status='RECALCULATING';
+        RETURN false;
+    END IF;
+    SELECT venture_id INTO STRICT venture FROM core.venture WHERE venture_pk=s.primary_venture_pk
+        AND owner_member_id=p_member AND status='ACTIVE';
+    key_text := 'sci-retry:' || p_member || ':' || s.current_projection_version || ':' || coalesce(previous,0);
+    PERFORM nlp.enqueue_sci_scoring_job(('sci_' || md5(key_text))::varchar,p_member,venture,p_member,
+        'PROJECTION_VERSION_REPAIR',key_text::varchar,CURRENT_TIMESTAMP);
+    UPDATE social.sci_member_state SET projection_status='RECALCULATING',projection_started_at=CURRENT_TIMESTAMP,
+        projection_error_code=NULL, updated_at=CURRENT_TIMESTAMP WHERE owner_member_id=p_member;
+    RETURN true;
+END;
+$$;
+REVOKE ALL ON FUNCTION social.retry_initial_scoring(varchar,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION social.retry_initial_scoring(varchar,boolean) TO olga_dml_writer;
+
+-- Draft saves must never publish a member. Explicit Core sharing verifies the
+-- primary pair, the live WANT, consent and visibility before setting general_until.
+-- 029 may have been installed by a different migration identity. Rebind the
+-- table trigger without altering that identity's function or ownership.
+CREATE OR REPLACE FUNCTION core.stop_inactive_general_sharing()
+RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $legacy$
+BEGIN
+    IF NEW.context_id='GENERAL' AND NEW.intent_type='WANT' AND NEW.status='INACTIVE' THEN
+        UPDATE core.live_preference SET general_until=NULL,general_share_id=NULL,updated_at=CURRENT_TIMESTAMP
+        WHERE member_id=NEW.member_id AND general_until IS NOT NULL;
+    END IF;
+    RETURN NEW;
+END;
+$legacy$;
+CREATE OR REPLACE TRIGGER sync_legacy_general_sharing
+AFTER INSERT OR UPDATE OF status,expires_at ON nlp.nlp_intent
+FOR EACH ROW EXECUTE FUNCTION core.stop_inactive_general_sharing();
+REVOKE ALL ON FUNCTION core.stop_inactive_general_sharing() FROM PUBLIC;
+
+-- A refresh must not move the original deadline. Ending visibility is always allowed.
+CREATE OR REPLACE FUNCTION core.bound_general_visibility() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    IF NEW.general_until IS NOT NULL THEN
+        NEW.general_until := least(NEW.general_until,clock_timestamp()+interval '2 hours');
+        IF TG_OP='UPDATE' AND OLD.general_until>CURRENT_TIMESTAMP THEN
+            NEW.general_until := least(NEW.general_until,OLD.general_until);
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+-- 028 created live_preference under the installing login on incremental upgrades.
+-- Use that login's existing trigger privilege only when the DDL role lacks it.
+DO $install_bound_trigger$
+DECLARE
+    use_login boolean := NOT has_table_privilege(current_user, 'core.live_preference', 'TRIGGER');
+BEGIN
+    IF use_login THEN SET LOCAL ROLE NONE; END IF;
+    CREATE OR REPLACE TRIGGER bound_general_visibility BEFORE INSERT OR UPDATE OF general_until
+    ON core.live_preference FOR EACH ROW EXECUTE FUNCTION core.bound_general_visibility();
+    IF use_login THEN SET LOCAL ROLE olga_ddl_admin; END IF;
+END;
+$install_bound_trigger$;
+REVOKE ALL ON FUNCTION core.bound_general_visibility() FROM PUBLIC;
+
+DO $limit$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='event.live_mode_session'::regclass
+                   AND conname='ck_live_mode_two_hours') THEN
+        ALTER TABLE event.live_mode_session ADD CONSTRAINT ck_live_mode_two_hours
+            CHECK (status<>'ACTIVE' OR active_until<=activated_at+interval '2 hours') NOT VALID;
+    END IF;
+END;
+$limit$;
+
+CREATE OR REPLACE FUNCTION social.enforce_primary_sci_intent_change()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, social, nlp
+AS $function$
+DECLARE
+    old_fingerprint char(64);
+    new_fingerprint char(64);
+    new_previewed_at timestamptz;
+BEGIN
+    IF TG_OP = 'UPDATE'
+       AND NEW.primary_intent_set_pk IS NOT DISTINCT FROM OLD.primary_intent_set_pk THEN
+        RETURN NEW;
+    END IF;
+
+    IF TG_OP = 'UPDATE' AND OLD.primary_intent_set_pk IS NOT NULL
+       AND NEW.primary_intent_set_pk IS NULL THEN
+        -- Only a confirmed removal of both goals may clear the primary pair.
+        IF NEW.primary_venture_pk IS NULL AND NEW.published_job_pk IS NULL
+           AND NEW.current_projection_version>OLD.current_projection_version
+           AND EXISTS (SELECT 1 FROM nlp.venture_intent_set i
+                       WHERE i.venture_intent_set_pk=OLD.primary_intent_set_pk AND i.owner_member_id=OLD.owner_member_id
+                         AND i.status='EXPIRED' AND i.raw_text='[deleted]') THEN
+            NEW.primary_context_changed_at := NULL;
+            RETURN NEW;
+        END IF;
+        RAISE EXCEPTION 'A primary SCI intent is required once established.';
+    END IF;
+
+    IF NEW.primary_intent_set_pk IS NULL THEN
+        RETURN NEW;
+    END IF;
+
+    SELECT intent_set.tag_fingerprint, intent_set.previewed_at
+      INTO new_fingerprint, new_previewed_at
+    FROM nlp.venture_intent_set intent_set
+    WHERE intent_set.venture_intent_set_pk = NEW.primary_intent_set_pk
+      AND intent_set.venture_pk = NEW.primary_venture_pk
+      AND intent_set.owner_member_id = NEW.owner_member_id;
+
+    IF new_fingerprint IS NULL OR new_previewed_at IS NULL THEN
+        RAISE EXCEPTION 'A previewed intent with a canonical tag fingerprint is required.';
+    END IF;
+
+    IF TG_OP = 'UPDATE' AND OLD.primary_intent_set_pk IS NOT NULL THEN
+        SELECT intent_set.tag_fingerprint INTO old_fingerprint
+        FROM nlp.venture_intent_set intent_set
+        WHERE intent_set.venture_intent_set_pk = OLD.primary_intent_set_pk;
+
+        IF old_fingerprint IS NOT NULL AND old_fingerprint = new_fingerprint THEN
+            NEW.primary_context_changed_at := OLD.primary_context_changed_at;
+            RETURN NEW;
+        END IF;
+
+        IF OLD.primary_context_changed_at IS NOT NULL
+           AND OLD.primary_context_changed_at > CURRENT_TIMESTAMP - interval '24 hours' THEN
+            RAISE EXCEPTION 'Primary SCI intent can change at most once every 24 hours.';
+        END IF;
+    END IF;
+
+    NEW.primary_context_changed_at := CURRENT_TIMESTAMP;
+    RETURN NEW;
+END;
+$function$;
+
+-- Remove only the member's current confirmed pair. Other businesses, connections,
+-- relationship history and historical snapshots are not part of this action.
+CREATE OR REPLACE FUNCTION social.remove_primary_intent(p_member varchar,p_version text)
+RETURNS boolean LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE
+    current_set bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_member,0));
+    SELECT s.primary_intent_set_pk INTO current_set
+    FROM social.sci_member_state s
+    JOIN nlp.venture_intent_set r ON r.venture_intent_set_pk=s.primary_intent_set_pk AND r.owner_member_id=p_member
+    JOIN social.vw_primary_intent i ON i.member_id=s.owner_member_id AND i.intent_set_id=r.intent_set_id
+    WHERE s.owner_member_id=p_member AND r.status='ACTIVE'
+      AND p_version='"'||md5(r.intent_set_id)||'-'||r.row_version||'"'
+    FOR UPDATE OF s,r;
+    IF NOT FOUND THEN RETURN false; END IF;
+    IF EXISTS (SELECT 1 FROM core.live_preference WHERE member_id=p_member AND general_until>now())
+       OR EXISTS (SELECT 1 FROM event.live_mode_session WHERE member_id=p_member AND status='ACTIVE' AND active_until>now())
+       THEN RETURN false; END IF;
+    DELETE FROM nlp.nlp_processing_job j USING nlp.nlp_intent n
+        WHERE n.member_id=p_member AND n.venture_intent_set_pk=current_set AND j.intent_id=n.intent_id;
+    DELETE FROM nlp.nlp_embedding e USING nlp.nlp_intent n
+        WHERE n.member_id=p_member AND n.venture_intent_set_pk=current_set AND e.intent_id=n.intent_id;
+    UPDATE nlp.nlp_intent SET original_text='[deleted]',normalized_text='[deleted]',normalized_hash=repeat('0',64),
+        category=NULL,industry=NULL,geography=NULL,buyer_industries=NULL,status='INACTIVE',expires_at=now(),updated_at=now()
+    WHERE member_id=p_member AND venture_intent_set_pk=current_set;
+    UPDATE nlp.venture_intent_set SET raw_text='[deleted]',structured_intent_json='{}'::jsonb,status='EXPIRED',
+        valid_until=clock_timestamp(),updated_at=now()
+    WHERE venture_intent_set_pk=current_set AND owner_member_id=p_member;
+    UPDATE social.sci_member_state SET primary_venture_pk=NULL,primary_intent_set_pk=NULL,
+        projection_status='READY',current_projection_version=current_projection_version+1,published_job_pk=NULL,
+        projection_started_at=NULL,projection_completed_at=NULL,projection_error_code=NULL,updated_at=now()
+    WHERE owner_member_id=p_member;
+    DELETE FROM social.sci_reach_out_projection WHERE owner_member_id=p_member;
+    DELETE FROM social.sci_contact_projection WHERE owner_member_id=p_member;
+    DELETE FROM social.sci_summary_projection WHERE owner_member_id=p_member;
+    DELETE FROM nlp.sci_link_score WHERE owner_member_id=p_member;
+    RETURN true;
+END;
+$$;
+REVOKE ALL ON FUNCTION social.remove_primary_intent(varchar,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION social.remove_primary_intent(varchar,text) TO olga_dml_writer;
+
+-- ======================== AUTH CONFIRMATION ========================
+CREATE TABLE IF NOT EXISTS iam.auth_confirmation (
+    auth_confirmation_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    member_id varchar(64) NOT NULL,
+    ticket_hash char(64) NOT NULL UNIQUE,
+    proof_hash char(64) NOT NULL UNIQUE,
+    identity_ciphertext bytea NOT NULL,
+    expires_at timestamptz NOT NULL,
+    completion_hash char(64),
+    row_version bigint NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS ix_auth_confirmation_member ON iam.auth_confirmation (member_id);
+CREATE INDEX IF NOT EXISTS ix_auth_confirmation_expiry ON iam.auth_confirmation (expires_at);
+CREATE OR REPLACE TRIGGER set_row_version BEFORE UPDATE ON iam.auth_confirmation
+    FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+GRANT SELECT, INSERT, UPDATE, DELETE ON iam.auth_confirmation TO olga_dml_writer;
+GRANT USAGE, SELECT ON SEQUENCE iam.auth_confirmation_auth_confirmation_id_seq TO olga_dml_writer;
+
+-- ======================== GO LIVE MEETING PROMPTS ========================
+CREATE OR REPLACE VIEW social.vw_relationship_interaction WITH (security_invoker=true) AS
+SELECT own.member_id AS owner_member_id, other.member_id AS contact_member_id,
+       CASE WHEN o.source_commit_id IS NULL THEN o.outcome_id ELSE ('commit_meeting_'||md5(o.source_commit_id))::varchar(64) END AS interaction_id,
+       o.outcome_id, o.source_commit_id AS commit_id,
+       r.context_id AS event_id, e.name AS event_name, o.outcome_type, o.status,
+       o.occurred_at, o.confirmation_due_at, o.verified_at, o.valid_until,
+       decision.decision AS own_decision, decision.meeting_result_code, o.result_type,
+       o.row_version,
+       EXISTS (SELECT 1 FROM social.connection c JOIN social.contact_link l ON l.connection_id=c.connection_id
+               WHERE c.status='ACTIVE' AND l.lifecycle_state='CONNECTED'
+               AND l.owner_member_id=own.member_id AND l.contact_member_id=other.member_id
+               AND c.member_low_id=LEAST(own.member_id,other.member_id)
+               AND c.member_high_id=GREATEST(own.member_id,other.member_id))
+       AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+               AND ((b.blocker_member_id=own.member_id AND b.blocked_member_id=other.member_id)
+                 OR (b.blocker_member_id=other.member_id AND b.blocked_member_id=own.member_id))) AS active_connection
+FROM social.relationship_outcome o
+JOIN social.relationship_outcome_party own ON own.relationship_outcome_pk=o.relationship_outcome_pk
+    AND own.party_role IN ('INITIATOR','PARTICIPANT')
+JOIN social.relationship_outcome_party other ON other.relationship_outcome_pk=o.relationship_outcome_pk
+    AND other.member_id<>own.member_id AND other.party_role IN ('INITIATOR','PARTICIPANT')
+LEFT JOIN social.connection_request r ON r.connection_request_id=o.source_commit_id
+LEFT JOIN event.event e ON e.event_id=r.context_id
+LEFT JOIN LATERAL (
+    SELECT confirmation.decision, confirmation.meeting_result_code
+    FROM social.relationship_outcome_confirmation confirmation
+    WHERE confirmation.relationship_outcome_pk=o.relationship_outcome_pk
+      AND confirmation.actor_type='MEMBER' AND confirmation.actor_member_id=own.member_id
+      AND confirmation.decision IN ('CONFIRM','DENY')
+    ORDER BY confirmation.created_at DESC, confirmation.relationship_outcome_confirmation_pk DESC
+    LIMIT 1
+) decision ON true
+UNION ALL
+SELECT side.member_id, side.other_id,
+       ('commit_meeting_'||md5(r.connection_request_id))::varchar(64), NULL::varchar(64), r.connection_request_id,
+       r.context_id, e.name, 'MEETING'::varchar(20),
+       CASE WHEN r.responded_at + interval '7 days' <= CURRENT_TIMESTAMP THEN 'EXPIRED' ELSE 'PENDING' END,
+       r.responded_at, r.responded_at + interval '7 days', NULL::timestamptz, NULL::timestamptz,
+       NULL::varchar(20), NULL::varchar(32), NULL::varchar(32), NULL::bigint,
+       EXISTS (SELECT 1 FROM social.connection c JOIN social.contact_link l ON l.connection_id=c.connection_id
+               WHERE c.status='ACTIVE' AND l.lifecycle_state='CONNECTED'
+               AND l.owner_member_id=side.member_id AND l.contact_member_id=side.other_id
+               AND c.member_low_id=LEAST(side.member_id,side.other_id)
+               AND c.member_high_id=GREATEST(side.member_id,side.other_id))
+       AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+               AND ((b.blocker_member_id=side.member_id AND b.blocked_member_id=side.other_id)
+                 OR (b.blocker_member_id=side.other_id AND b.blocked_member_id=side.member_id)))
+FROM social.connection_request r
+LEFT JOIN event.event e ON e.event_id=r.context_id
+CROSS JOIN LATERAL (VALUES (r.sender_member_id,r.recipient_member_id),
+                          (r.recipient_member_id,r.sender_member_id)) side(member_id,other_id)
+WHERE r.status='ACCEPTED' AND r.responded_at IS NOT NULL
+  AND (e.event_id IS NOT NULL OR (r.context_id IS NULL
+       AND (r.nearby_id IS NOT NULL OR r.match_result_id IS NOT NULL OR r.note='Met nearby on Ol-ga')
+       AND EXISTS (SELECT 1 FROM social.connection origin
+                   WHERE origin.accepted_request_id=r.connection_request_id AND origin.status='ACTIVE')))
+  AND NOT EXISTS (SELECT 1 FROM social.relationship_outcome o WHERE o.source_commit_id=r.connection_request_id);
+
 -- ======================== VERIFICATION ========================
 INSERT INTO notification.notification_policy (
     community_id, purpose_code, channel, policy_version, status, member_opt_out_allowed,
@@ -7975,6 +9219,14 @@ BEGIN
         IF to_regclass(item) IS NULL THEN RAISE EXCEPTION 'Required temporal history table is missing: %', item; END IF;
     END LOOP;
     FOREACH item IN ARRAY expected_history_source_tables LOOP
+        IF (SELECT array_agg(format('%I:%s', attname, format_type(atttypid, atttypmod)) ORDER BY attnum)
+              FROM pg_attribute WHERE attrelid = item::regclass AND attnum > 0 AND NOT attisdropped)
+           IS DISTINCT FROM
+           (SELECT array_agg(format('%I:%s', attname, format_type(atttypid, atttypmod)) ORDER BY attnum)
+              FROM pg_attribute WHERE attrelid = format('history.%I', replace(item, '.', '_'))::regclass
+                AND attnum > 0 AND NOT attisdropped) THEN
+            RAISE EXCEPTION 'Temporal history column order or type mismatch for %', item;
+        END IF;
         IF NOT EXISTS (
             SELECT 1 FROM pg_trigger t
             WHERE t.tgrelid = item::regclass AND t.tgname = 'versioning_history'
