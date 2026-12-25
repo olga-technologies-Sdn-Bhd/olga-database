@@ -35,6 +35,8 @@ $sections = @(
     @{ Label = 'LIVE RELIABILITY'; File = 'migrations/029_live_reliability.sql'; BodyOnly = $true },
     @{ Label = 'SCI AND NEARBY RELIABILITY'; File = 'migrations/030_sci_nearby_reliability.sql'; BodyOnly = $true },
     @{ Label = 'PRIMARY INTENT'; File = 'migrations/031_primary_intent.sql'; BodyOnly = $true },
+    @{ Label = 'AUTH CONFIRMATION'; File = 'migrations/032_auth_confirmation.sql'; BodyOnly = $true },
+    @{ Label = 'GO LIVE MEETING PROMPTS'; File = 'migrations/033_go_live_meeting_prompts.sql'; BodyOnly = $true },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()

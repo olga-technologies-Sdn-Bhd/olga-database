@@ -222,3 +222,7 @@ The message remains available through chat REST/sync.
 ### Member authentication
 
 Apply `migrations/024_member_sessions.sql` after `023` and before the matching Core/NLP deployment. It adds hashed, revocable opaque bearer credentials to `iam.auth_session`; existing sessions do not become credentials. Deploy mobile in the same release: legacy `X-Member-Id` calls are rejected. Full setup includes this migration. Raw bearer tokens are never stored.
+
+### Interactive authentication (032)
+
+Apply `migrations/032_auth_confirmation.sql` after 031 and before the new Core release on both databases. This is additive. Keep existing members, sessions and provider mappings. Confirmation rows contain the member ID, hashes, encrypted verification state and expiry. Core rejects expired rows and prunes them on subsequent requests. Account erasure also removes confirmations for that member. Check `SELECT to_regclass('iam.auth_confirmation');` and the unique indexes before enabling mobile. Rolling back the client does not require dropping the table.

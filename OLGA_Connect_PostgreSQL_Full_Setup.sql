@@ -9050,6 +9050,83 @@ $$;
 REVOKE ALL ON FUNCTION social.remove_primary_intent(varchar,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION social.remove_primary_intent(varchar,text) TO olga_dml_writer;
 
+-- ======================== AUTH CONFIRMATION ========================
+CREATE TABLE IF NOT EXISTS iam.auth_confirmation (
+    auth_confirmation_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    member_id varchar(64) NOT NULL,
+    ticket_hash char(64) NOT NULL UNIQUE,
+    proof_hash char(64) NOT NULL UNIQUE,
+    identity_ciphertext bytea NOT NULL,
+    expires_at timestamptz NOT NULL,
+    completion_hash char(64),
+    row_version bigint NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS ix_auth_confirmation_member ON iam.auth_confirmation (member_id);
+CREATE INDEX IF NOT EXISTS ix_auth_confirmation_expiry ON iam.auth_confirmation (expires_at);
+CREATE OR REPLACE TRIGGER set_row_version BEFORE UPDATE ON iam.auth_confirmation
+    FOR EACH ROW EXECUTE FUNCTION ops.set_row_version();
+GRANT SELECT, INSERT, UPDATE, DELETE ON iam.auth_confirmation TO olga_dml_writer;
+GRANT USAGE, SELECT ON SEQUENCE iam.auth_confirmation_auth_confirmation_id_seq TO olga_dml_writer;
+
+-- ======================== GO LIVE MEETING PROMPTS ========================
+CREATE OR REPLACE VIEW social.vw_relationship_interaction WITH (security_invoker=true) AS
+SELECT own.member_id AS owner_member_id, other.member_id AS contact_member_id,
+       CASE WHEN o.source_commit_id IS NULL THEN o.outcome_id ELSE ('commit_meeting_'||md5(o.source_commit_id))::varchar(64) END AS interaction_id,
+       o.outcome_id, o.source_commit_id AS commit_id,
+       r.context_id AS event_id, e.name AS event_name, o.outcome_type, o.status,
+       o.occurred_at, o.confirmation_due_at, o.verified_at, o.valid_until,
+       decision.decision AS own_decision, decision.meeting_result_code, o.result_type,
+       o.row_version,
+       EXISTS (SELECT 1 FROM social.connection c JOIN social.contact_link l ON l.connection_id=c.connection_id
+               WHERE c.status='ACTIVE' AND l.lifecycle_state='CONNECTED'
+               AND l.owner_member_id=own.member_id AND l.contact_member_id=other.member_id
+               AND c.member_low_id=LEAST(own.member_id,other.member_id)
+               AND c.member_high_id=GREATEST(own.member_id,other.member_id))
+       AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+               AND ((b.blocker_member_id=own.member_id AND b.blocked_member_id=other.member_id)
+                 OR (b.blocker_member_id=other.member_id AND b.blocked_member_id=own.member_id))) AS active_connection
+FROM social.relationship_outcome o
+JOIN social.relationship_outcome_party own ON own.relationship_outcome_pk=o.relationship_outcome_pk
+    AND own.party_role IN ('INITIATOR','PARTICIPANT')
+JOIN social.relationship_outcome_party other ON other.relationship_outcome_pk=o.relationship_outcome_pk
+    AND other.member_id<>own.member_id AND other.party_role IN ('INITIATOR','PARTICIPANT')
+LEFT JOIN social.connection_request r ON r.connection_request_id=o.source_commit_id
+LEFT JOIN event.event e ON e.event_id=r.context_id
+LEFT JOIN LATERAL (
+    SELECT confirmation.decision, confirmation.meeting_result_code
+    FROM social.relationship_outcome_confirmation confirmation
+    WHERE confirmation.relationship_outcome_pk=o.relationship_outcome_pk
+      AND confirmation.actor_type='MEMBER' AND confirmation.actor_member_id=own.member_id
+      AND confirmation.decision IN ('CONFIRM','DENY')
+    ORDER BY confirmation.created_at DESC, confirmation.relationship_outcome_confirmation_pk DESC
+    LIMIT 1
+) decision ON true
+UNION ALL
+SELECT side.member_id, side.other_id,
+       ('commit_meeting_'||md5(r.connection_request_id))::varchar(64), NULL::varchar(64), r.connection_request_id,
+       r.context_id, e.name, 'MEETING'::varchar(20),
+       CASE WHEN r.responded_at + interval '7 days' <= CURRENT_TIMESTAMP THEN 'EXPIRED' ELSE 'PENDING' END,
+       r.responded_at, r.responded_at + interval '7 days', NULL::timestamptz, NULL::timestamptz,
+       NULL::varchar(20), NULL::varchar(32), NULL::varchar(32), NULL::bigint,
+       EXISTS (SELECT 1 FROM social.connection c JOIN social.contact_link l ON l.connection_id=c.connection_id
+               WHERE c.status='ACTIVE' AND l.lifecycle_state='CONNECTED'
+               AND l.owner_member_id=side.member_id AND l.contact_member_id=side.other_id
+               AND c.member_low_id=LEAST(side.member_id,side.other_id)
+               AND c.member_high_id=GREATEST(side.member_id,side.other_id))
+       AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+               AND ((b.blocker_member_id=side.member_id AND b.blocked_member_id=side.other_id)
+                 OR (b.blocker_member_id=side.other_id AND b.blocked_member_id=side.member_id)))
+FROM social.connection_request r
+LEFT JOIN event.event e ON e.event_id=r.context_id
+CROSS JOIN LATERAL (VALUES (r.sender_member_id,r.recipient_member_id),
+                          (r.recipient_member_id,r.sender_member_id)) side(member_id,other_id)
+WHERE r.status='ACCEPTED' AND r.responded_at IS NOT NULL
+  AND (e.event_id IS NOT NULL OR (r.context_id IS NULL
+       AND (r.nearby_id IS NOT NULL OR r.match_result_id IS NOT NULL OR r.note='Met nearby on Ol-ga')
+       AND EXISTS (SELECT 1 FROM social.connection origin
+                   WHERE origin.accepted_request_id=r.connection_request_id AND origin.status='ACTIVE')))
+  AND NOT EXISTS (SELECT 1 FROM social.relationship_outcome o WHERE o.source_commit_id=r.connection_request_id);
+
 -- ======================== VERIFICATION ========================
 INSERT INTO notification.notification_policy (
     community_id, purpose_code, channel, policy_version, status, member_opt_out_allowed,
