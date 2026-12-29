@@ -283,8 +283,8 @@ def main() -> None:
         "interval '24 hours'",
         "tag_fingerprint",
         "CREATE TABLE IF NOT EXISTS social.sci_relationship_history",
-        "find_by_phone boolean NOT NULL DEFAULT false",
-        "find_by_email boolean NOT NULL DEFAULT false",
+        "find_by_phone boolean NOT NULL DEFAULT true",
+        "find_by_email boolean NOT NULL DEFAULT true",
         "FROM olga_nlp_worker",
     ):
         if required_sci_v2_contract not in sci_v2:
@@ -294,6 +294,18 @@ def main() -> None:
     for name, text in texts.items():
         if text.strip() not in full_setup:
             fail(f"standalone setup is stale relative to {name}")
+    discovery = (ROOT / "migrations/035_contact_discovery.sql").read_text(encoding="utf-8")
+    validate_delimiters("035_contact_discovery.sql", discovery)
+    body = discovery.split("-- BEGIN FULL SETUP BODY", 1)[1].split("-- END FULL SETUP BODY", 1)[0].strip()
+    if body not in full_setup or "provider_email_hash character(64)" not in texts["010_tables.sql"]:
+        fail("Contact discovery setup and migration must agree")
+    if re.search(r"UPDATE\s+core\.member_discovery_preference", discovery, re.I):
+        fail("Discovery defaults must preserve saved preferences")
+    reminders = (ROOT / "migrations/036_connection_source_and_reminders.sql").read_text(encoding="utf-8")
+    validate_delimiters("036_connection_source_and_reminders.sql", reminders)
+    body = reminders.split("-- BEGIN FULL SETUP BODY", 1)[1].split("-- END FULL SETUP BODY", 1)[0].strip()
+    if body not in full_setup or "AND NOT pref.push_enabled" not in body or "from_phone_contact" not in body:
+        fail("Connection source and reminder defaults must be included in full setup")
     for name in UPGRADE_FILES:
         text = (ROOT / name).read_text(encoding="utf-8")
         validate_delimiters(name, text)

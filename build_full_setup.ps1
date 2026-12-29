@@ -38,6 +38,8 @@ $sections = @(
     @{ Label = 'AUTH CONFIRMATION'; File = 'migrations/032_auth_confirmation.sql'; BodyOnly = $true },
     @{ Label = 'GO LIVE MEETING PROMPTS'; File = 'migrations/033_go_live_meeting_prompts.sql'; BodyOnly = $true },
     @{ Label = 'INTENT REMINDERS AFTER SUBMISSION'; File = 'migrations/034_intent_reminders_after_submission.sql'; BodyOnly = $true },
+    @{ Label = 'CONTACT DISCOVERY'; File = 'migrations/035_contact_discovery.sql'; BodyOnly = $true },
+    @{ Label = 'CONNECTION SOURCE AND REMINDERS'; File = 'migrations/036_connection_source_and_reminders.sql'; BodyOnly = $true },
     @{ Label = 'VERIFICATION'; File = '090_verify.sql' }
 )
 $parts = [System.Collections.Generic.List[string]]::new()

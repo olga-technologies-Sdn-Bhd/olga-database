@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS iam.member_identity (
         provider varchar(32) NOT NULL, -- EMAIL, PHONE, ENTRA or approved provider.
         provider_subject_hash char(64) NOT NULL, -- Keyed deterministic hash used for equality lookup and uniqueness.
         provider_subject_ciphertext bytea NOT NULL, -- Encrypted normalized email/mobile or external subject.
+        provider_email_hash character(64) NULL, -- Verified Apple or Google contact lookup only.
         display_hint varchar(80) NULL, -- Masked support hint; never authoritative.
         is_primary boolean NOT NULL CONSTRAINT df_member_identity_is_primary DEFAULT (false), -- Primary sign-in identity flag.
         status varchar(16) NOT NULL CONSTRAINT df_member_identity_status DEFAULT ('ACTIVE'), -- ACTIVE or REVOKED.

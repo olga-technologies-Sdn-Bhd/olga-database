@@ -226,3 +226,11 @@ Apply `migrations/024_member_sessions.sql` after `023` and before the matching C
 ### Interactive authentication (032)
 
 Apply `migrations/032_auth_confirmation.sql` after 031 and before the new Core release on both databases. This is additive. Keep existing members, sessions and provider mappings. Confirmation rows contain the member ID, hashes, encrypted verification state and expiry. Core rejects expired rows and prunes them on subsequent requests. Account erasure also removes confirmations for that member. Check `SELECT to_regclass('iam.auth_confirmation');` and the unique indexes before enabling mobile. Rolling back the client does not require dropping the table.
+
+### Contact discovery (035)
+
+Apply `migrations/035_contact_discovery.sql` after 034, then deploy Core before mobile. The migration preserves saved preferences. Members without saved choices default to discovery by verified phone and email. Google and Apple contact lookup uses a keyed email hash on the existing identity. Existing accounts receive it on their next sign-in with a verified email claim.
+
+### Connection source and reminders (036)
+
+Apply migrations/036_connection_source_and_reminders.sql after 035 and before Core. Contact requests can record their origin. The 90-day review reminder is on unless the member has switched it off. Existing notification choices are preserved.
